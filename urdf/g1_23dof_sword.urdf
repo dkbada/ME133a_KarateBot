@@ -973,4 +973,115 @@
     <origin xyz="0 0 0.80" rpy="0 0 0"/>
   </joint>
 
+  <!-- ================================================================== -->
+  <!-- TARGET: straw upper-body training dummy on a post, fixed in the  -->
+  <!-- world.  Move the whole target by editing 'world_to_target_stand'.  -->
+  <!-- 'target_link' is the center of the dummy's head (the aim point).   -->
+  <!-- ================================================================== -->
+  <material name="straw">
+    <color rgba="0.86 0.72 0.38 1.0"/>
+  </material>
+  <material name="straw_dark">
+    <color rgba="0.76 0.61 0.30 1.0"/>
+  </material>
+  <material name="twine">
+    <color rgba="0.42 0.28 0.14 1.0"/>
+  </material>
+  <material name="wood">
+    <color rgba="0.55 0.38 0.20 1.0"/>
+  </material>
+
+  <joint name="world_to_target_stand" type="fixed">
+    <parent link="world"/>
+    <child link="target_stand_link"/>
+    <origin xyz="0.84 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Stand + body (frame on the ground under the dummy). -->
+  <link name="target_stand_link">
+    <!-- wooden base and post -->
+    <visual>
+      <origin xyz="0 0 0.02" rpy="0 0 0"/>
+      <geometry><box size="0.35 0.35 0.04"/></geometry>
+      <material name="wood"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.41" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.035" length="0.74"/></geometry>
+      <material name="wood"/>
+    </visual>
+    <!-- straw torso -->
+    <visual>
+      <origin xyz="0 0 0.98" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.12" length="0.40"/></geometry>
+      <material name="straw"/>
+    </visual>
+    <!-- shoulders (bundle across the body) and arm stubs -->
+    <visual>
+      <origin xyz="0 0 1.12" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.06" length="0.38"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0.17 1.01" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.045" length="0.22"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="0 -0.17 1.01" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.045" length="0.22"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <!-- twine bindings around the torso -->
+    <visual>
+      <origin xyz="0 0 0.83" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.124" length="0.015"/></geometry>
+      <material name="twine"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.98" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.124" length="0.015"/></geometry>
+      <material name="twine"/>
+    </visual>
+    <!-- neck -->
+    <visual>
+      <origin xyz="0 0 1.20" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.045" length="0.06"/></geometry>
+      <material name="twine"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.98" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.12" length="0.40"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="target_stand_to_target" type="fixed">
+    <parent link="target_stand_link"/>
+    <child link="target_link"/>
+    <origin xyz="0 0 1.31" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Head: the aim point of the strike. -->
+  <link name="target_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.004" ixy="0" ixz="0" iyy="0.004" iyz="0" izz="0.004"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.10"/></geometry>
+      <material name="straw"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.085" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.03" length="0.04"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.10"/></geometry>
+    </collision>
+  </link>
+
 </robot>
