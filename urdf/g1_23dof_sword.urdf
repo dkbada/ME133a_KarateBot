@@ -11,12 +11,58 @@
     <compiler meshdir="meshes" discardvisual="false"/>
   </mujoco>
 
-  <!-- World frame, with the pelvis fixed at standing height (feet on the ground). -->
+  <!-- World frame and a VIRTUAL FLOATING BASE: six massless joints      -->
+  <!-- (x, y, z, yaw, pitch, roll) carry the pelvis.  All zero = standing -->
+  <!-- upright with the pelvis 0.793 m up (feet on the ground).  The      -->
+  <!-- whole-body IK moves these together with the legs, keeping the feet  -->
+  <!-- planted, so the body can lean, crouch and turn.                     -->
   <link name="world"/>
-  <joint name="world_to_pelvis" type="fixed">
+  <link name="base_x_link"/>
+  <link name="base_y_link"/>
+  <link name="base_z_link"/>
+  <link name="base_yaw_link"/>
+  <link name="base_pitch_link"/>
+  <joint name="base_x_joint" type="prismatic">
     <parent link="world"/>
-    <child link="pelvis"/>
+    <child link="base_x_link"/>
     <origin xyz="0 0 0.793" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-2" upper="2" effort="1000" velocity="10"/>
+  </joint>
+  <joint name="base_y_joint" type="prismatic">
+    <parent link="base_x_link"/>
+    <child link="base_y_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2" upper="2" effort="1000" velocity="10"/>
+  </joint>
+  <joint name="base_z_joint" type="prismatic">
+    <parent link="base_y_link"/>
+    <child link="base_z_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-0.8" upper="0.3" effort="1000" velocity="10"/>
+  </joint>
+  <joint name="base_yaw_joint" type="revolute">
+    <parent link="base_z_link"/>
+    <child link="base_yaw_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.1416" upper="3.1416" effort="1000" velocity="10"/>
+  </joint>
+  <joint name="base_pitch_joint" type="revolute">
+    <parent link="base_yaw_link"/>
+    <child link="base_pitch_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.5" upper="1.5" effort="1000" velocity="10"/>
+  </joint>
+  <joint name="base_roll_joint" type="revolute">
+    <parent link="base_pitch_link"/>
+    <child link="pelvis"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-1.5" upper="1.5" effort="1000" velocity="10"/>
   </joint>
 
   <link name="pelvis">
@@ -974,8 +1020,8 @@
   </joint>
 
   <!-- ================================================================== -->
-  <!-- TARGET: straw upper-body training dummy on a post, fixed in the  -->
-  <!-- world.  Move the whole target by editing 'world_to_target_stand'.  -->
+  <!-- TARGET: straw upper-body training dummy on a telescoping stand.  -->
+  <!-- It moves on the target_x/y/z slider joints.                       -->
   <!-- 'target_link' is the center of the dummy's head (the aim point).   -->
   <!-- ================================================================== -->
   <material name="straw">
@@ -991,77 +1037,50 @@
     <color rgba="0.55 0.38 0.20 1.0"/>
   </material>
 
-  <joint name="world_to_target_stand" type="fixed">
+  <!-- The target moves on three slider joints (published by the node), -->
+  <!-- with all zero = head at (0.84, 0, 1.31).                           -->
+  <link name="target_x_link"/>
+  <joint name="target_x_joint" type="prismatic">
     <parent link="world"/>
-    <child link="target_stand_link"/>
+    <child link="target_x_link"/>
     <origin xyz="0.84 0 0" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-0.5" upper="1.5" effort="100" velocity="2"/>
+  </joint>
+  <joint name="target_y_joint" type="prismatic">
+    <parent link="target_x_link"/>
+    <child link="target_stand_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="100" velocity="2"/>
   </joint>
 
-  <!-- Stand + body (frame on the ground under the dummy). -->
+  <!-- Ground stand: wooden base and a hollow lower post (telescoping). -->
   <link name="target_stand_link">
-    <!-- wooden base and post -->
     <visual>
       <origin xyz="0 0 0.02" rpy="0 0 0"/>
       <geometry><box size="0.35 0.35 0.04"/></geometry>
       <material name="wood"/>
     </visual>
     <visual>
-      <origin xyz="0 0 0.41" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.035" length="0.74"/></geometry>
+      <origin xyz="0 0 0.37" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.04" length="0.66"/></geometry>
       <material name="wood"/>
     </visual>
-    <!-- straw torso -->
-    <visual>
-      <origin xyz="0 0 0.98" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.12" length="0.40"/></geometry>
-      <material name="straw"/>
-    </visual>
-    <!-- shoulders (bundle across the body) and arm stubs -->
-    <visual>
-      <origin xyz="0 0 1.12" rpy="1.5708 0 0"/>
-      <geometry><cylinder radius="0.06" length="0.38"/></geometry>
-      <material name="straw_dark"/>
-    </visual>
-    <visual>
-      <origin xyz="0 0.17 1.01" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.045" length="0.22"/></geometry>
-      <material name="straw_dark"/>
-    </visual>
-    <visual>
-      <origin xyz="0 -0.17 1.01" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.045" length="0.22"/></geometry>
-      <material name="straw_dark"/>
-    </visual>
-    <!-- twine bindings around the torso -->
-    <visual>
-      <origin xyz="0 0 0.83" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.124" length="0.015"/></geometry>
-      <material name="twine"/>
-    </visual>
-    <visual>
-      <origin xyz="0 0 0.98" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.124" length="0.015"/></geometry>
-      <material name="twine"/>
-    </visual>
-    <!-- neck -->
-    <visual>
-      <origin xyz="0 0 1.20" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.045" length="0.06"/></geometry>
-      <material name="twine"/>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0.98" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.12" length="0.40"/></geometry>
-    </collision>
   </link>
 
-  <joint name="target_stand_to_target" type="fixed">
+  <!-- Height slider: the dummy and its inner post slide in the stand. -->
+  <joint name="target_z_joint" type="prismatic">
     <parent link="target_stand_link"/>
     <child link="target_link"/>
     <origin xyz="0 0 1.31" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-0.34" upper="0.32" effort="100" velocity="2"/>
   </joint>
 
   <!-- Head: the aim point of the strike. -->
+  <!-- Dummy (head = target_link origin, the aim point), torso and the   -->
+  <!-- inner post that slides inside the stand's lower post.              -->
   <link name="target_link">
     <inertial>
       <origin xyz="0 0 0" rpy="0 0 0"/>
@@ -1078,9 +1097,53 @@
       <geometry><cylinder radius="0.03" length="0.04"/></geometry>
       <material name="straw_dark"/>
     </visual>
+    <visual>
+      <origin xyz="0 0 -0.11" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.045" length="0.06"/></geometry>
+      <material name="twine"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 -0.33" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.12" length="0.40"/></geometry>
+      <material name="straw"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 -0.19" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.06" length="0.38"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0.17 -0.30" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.045" length="0.22"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="0 -0.17 -0.30" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.045" length="0.22"/></geometry>
+      <material name="straw_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 -0.48" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.124" length="0.015"/></geometry>
+      <material name="twine"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 -0.33" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.124" length="0.015"/></geometry>
+      <material name="twine"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 -0.73" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.028" length="0.40"/></geometry>
+      <material name="wood"/>
+    </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
       <geometry><sphere radius="0.10"/></geometry>
+    </collision>
+    <collision>
+      <origin xyz="0 0 -0.33" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.12" length="0.40"/></geometry>
     </collision>
   </link>
 

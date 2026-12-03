@@ -91,25 +91,24 @@ class SwingPlanner:
         q[self.AI] = v[2:]
         return q
 
-    def armerr(self, q, side, pg, a):
-        K = self.kin
-        T, _ = K.fkin(q, f'{side}_wrist_roll_rubber_hand')
+    def armerr(self, fk, side, pg, a):
+        T = fk.T[f'{side}_wrist_roll_rubber_hand']
         pgrip = T[:3, :3] @ GRIP[side] + T[:3, 3]
         # Keep the elbow out of the chest (in torso frame).
-        Te, _ = K.fkin(q, f'{side}_elbow_link')
-        Tt, _ = K.fkin(q, 'torso_link')
+        Te = fk.T[f'{side}_elbow_link']
+        Tt = fk.T['torso_link']
         d = Tt[:3, :3].T @ (Te[:3, 3] - Tt[:3, 3])
         pen = max(0.0, 0.16 - abs(d[1])) * (d[0] < 0.15)
         return np.r_[pg - pgrip, 0.3*(a - T[:3, 2]), 2*pen]
 
     def residual(self, v, th, vprev):
-        q = self.full(v)
+        fk = self.kin.fk_all(self.full(v))             # all link poses, once
         p = np.array([v[0], 0.0, v[1]])
         a = Roty(np.radians(th))[:, 2]                  # blade direction
         pnom, wp = nominal_handle(th)
         return np.concatenate([
-            self.armerr(q, 'right', p, a),
-            self.armerr(q, 'left',  p + a*LEFT_ON_HANDLE, a),
+            self.armerr(fk, 'right', p, a),
+            self.armerr(fk, 'left',  p + a*LEFT_ON_HANDLE, a),
             wp*(v[:2] - pnom),
             0.02*(v - vprev)])
 

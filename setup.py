@@ -28,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'swing = karate.swing:main',
+            'body_swing = karate.body_swing:main',
         ],
     },
 )
