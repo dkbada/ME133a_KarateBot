@@ -60,6 +60,14 @@ W_PLANE  = 50.0       # blade stays in the vertical swing plane
 W_SWING  = 5.0        # preferred blade angle within the plane (soft)
 W_EDGE   = 2.0        # blade edge (not the flat) leads the cut (soft)
 
+#TASK 8: ELBOWS DOWN PREFERENCE
+W_ELBOW_DOWN = 80.0  # Determines how strongly the solver prioritizes the elbow down correction   
+ELBOW_MARGIN = 0.03  # Minimum desired distance below the shoulder-hand midpoint (When acheived, the W_Elbow Down var turns off) 
+
+#TASK 9: ELBOWS OUT PREFERENCE
+W_ELBOW_OUT = 50.0     # Priority of keeping elbows away from the torso
+ELBOW_OUT_MARGIN = 0.16  # Minimum lateral distance from torso centerline (m)
+
 LAM = 35.0          # task error feedback gain (1/s)
 KP  = 2.0           # posture pull toward the ready stance (1/s)
 
@@ -404,6 +412,88 @@ class WholeBodyIK:
         qnom = goal.get('qnom', qnom)             # optional phase-specific posture
         rhs.append(np.sqrt(mu) * ((0 if qnd is None else qnd[A]) + KP * (qnom[A] - qa)))
 
+        ##############################################################
+        # 9. ELBOW-OUT POSTURE PREFERENCE
+        ##############################################################
+        if self.model in ('23', '29'):
+            for side in ('left', 'right'):
+
+                # Identify relevant links.
+                shoulder = K.joints_by_name(
+                    f'{side}_shoulder_pitch_joint')[3]
+                elbow = f'{side}_elbow_link'
+                hand = self.hand[side]
+
+                # Current world positions.
+                positionShoulder = fk.T[shoulder][:3, 3]
+                positionElbow = fk.T[elbow][:3, 3]
+                positionHand = fk.point(hand, self.grip[side])
+
+                # Linear Jacobians.
+                jacobianShoulder, _ = fk.jac(shoulder, positionShoulder)
+                jacobianElbow, _ = fk.jac(elbow, positionElbow)
+                jacobianHand, _ = fk.jac(hand, positionHand)
+
+                # Maximum preferred elbow height.
+                maxElbowHeight = 0.5 * (
+                    positionShoulder[2] + positionHand[2]
+                ) - ELBOW_MARGIN
+
+                # Positive when the elbow is too high.
+                elbowHeightError = positionElbow[2] - maxElbowHeight
+
+                # Jacobian of relative elbow height.
+                jacobianElbowDown = jacobianElbow[2] - 0.5 * (
+                    jacobianShoulder[2] + jacobianHand[2]
+                )
+
+                # Correct only when the elbow is too high.
+                if elbowHeightError > 0:
+                    add(jacobianElbowDown,
+                        -elbowHeightError,
+                        W_ELBOW_DOWN)
+
+        ##############################################################
+        # 9. ELBOW-OUT POSTURE PREFERENCE
+        ##############################################################
+
+        # Get the torso position and orientation.
+        torso = 'torso_link'
+        positionTorso = fk.T[torso][:3, 3]
+        rotationTorso = fk.T[torso][:3, :3]
+
+        for side in ('left', 'right'):
+
+            # Identify the elbow link.
+            elbow = f'{side}_elbow_link'
+            positionElbow = fk.T[elbow][:3, 3]
+
+            # Outward direction relative to the torso.
+            sideSign = 1.0 if side == 'left' else -1.0
+            outwardDirection = sideSign * rotationTorso[:, 1]
+
+            # Current lateral distance from torso centerline.
+            elbowDistance = outwardDirection @ (
+                positionElbow - positionTorso
+            )
+
+            # Positive when the elbow is too close to the torso.
+            elbowOutError = ELBOW_OUT_MARGIN - elbowDistance
+
+            # Calculate relative elbow Jacobian.
+            jacobianElbow, _ = fk.jac(elbow, positionElbow)
+            jacobianTorso, _ = fk.jac(torso, positionElbow)
+
+            jacobianElbowOut = outwardDirection @ (
+                jacobianElbow - jacobianTorso
+            )
+
+            # Push outward only when the margin is violated.
+            if elbowOutError > 0:
+                add(jacobianElbowOut,
+                    elbowOutError,
+                    W_ELBOW_OUT)
+
         Abig = np.vstack(rows)                   # the big weighted Jacobian
         b = np.concatenate(rhs)                  # and its right-hand side
 
@@ -585,6 +675,14 @@ class SwingScript:
     # Phases of one swing and their durations (s).
     PHASES = [('move', 1.5), ('hold', 0.5), ('raise', 1.2), ('pause', 0.3),
               ('strike', 0.6), ('hit', 0.6), ('return', 1.0)]
+
+    # Return to neutral between vertical and horizontal cuts.
+    # Return to neutral between vertical and horizontal cuts.
+    BETWEEN_PHASES = [
+        ('return_to_neutral', 1.0),
+        ('hold_neutral',      0.2),
+        ('reorient',          0.8)
+    ]
     # Extra phases for the horizontal cut (appended after the vertical swing):
     # wind up (blade level, pointing right), sweep through the torso to the
     # left, hold the follow-through, and return to ready.
@@ -602,7 +700,9 @@ class SwingScript:
         self.theta_hit = ik.M['theta_hit']        # this model's swing angles
         self.hcut_elev = ik.M['hcut_elev']
         self.hcut_dz = ik.M['hcut_dz']
-        self.phases = self.PHASES + (self.HPHASES if horizontal else [])
+        self.phases = self.PHASES + (
+            self.BETWEEN_PHASES + self.HPHASES if horizontal else []
+        )
         self.period = sum(T for _, T in self.phases)   # one full target cycle (s)
         if horizontal:
             # Arm shape for the cut (blade tilted HCUT_ELEV, hands in front),
@@ -641,34 +741,112 @@ class SwingScript:
 
     def state(self, t):
         '''(target position, handle position, blade angle, heading, phase).'''
+
         k, name, tc, T = self.phase(t)
-        tgt = self.targets[k % len(self.targets)]                  # this swing's target
+
+        tgt = self.targets[k % len(self.targets)]
         prev = self.targets[(k - 1) % len(self.targets)] if k > 0 else tgt
-        psi = self.ik.heading(tgt)               # face the target
-        s = quintic(tc, T)                       # progress through this phase
+
+        psi = self.ik.heading(tgt)
+        s = quintic(tc, T)
+
+
+        ##############################################################
+        # 1. TRANSITION BETWEEN OBJECTS
+        ##############################################################
+
+        # Return to neutral before moving the object.
+        if name == 'settle':
+            robotHeading = self.ik.heading(prev) * (1 - s)
+            return prev, self._handle('ready', robotHeading), \
+                self.th_ready, robotHeading, name
+
+        # Move the object while the robot stays neutral.
         if name == 'move':
-            # Slide the target from the previous spot and turn toward it.
-            ptgt = prev + (tgt - prev) * s
-            psi = self.ik.heading(prev) + (psi - self.ik.heading(prev)) * s
-            return ptgt, self._handle('ready', psi), self.th_ready, psi, name
+            targetPosition = prev + (tgt - prev) * s
+            robotHeading = 0.0
+            return targetPosition, self._handle('ready', robotHeading), \
+                self.th_ready, robotHeading, name
+
+        # Turn toward the new object.
+        if name == 'turn':
+            robotHeading = self.ik.heading(tgt) * s
+            return tgt, self._handle('ready', robotHeading), \
+                self.th_ready, robotHeading, name
+
+        # Stabilize before beginning the motion.
         if name == 'hold':
-            return tgt, self._handle('ready', psi), self.th_ready, psi, name
+            return tgt, self._handle('ready', psi), \
+                self.th_ready, psi, name
+
+
+        ##############################################################
+        # 2. VERTICAL MOTION
+        ##############################################################
+
+        # Move from ready to raised position.
         if name == 'raise':
-            # Ready -> raised overhead, blade tipping back.
-            h = self._handle('ready', psi) + (self._handle('raised', psi) - self._handle('ready', psi)) * s
-            return tgt, h, self.th_ready + (THETA_UP - self.th_ready) * s, psi, name
+            readyHandle = self._handle('ready', psi)
+            raisedHandle = self._handle('raised', psi)
+
+            handlePosition = readyHandle + (raisedHandle - readyHandle) * s
+            bladeAngle = self.th_ready + (THETA_UP - self.th_ready) * s
+
+            return tgt, handlePosition, bladeAngle, psi, name
+
+        # Pause in the raised position.
         if name == 'pause':
             return tgt, self._handle('raised', psi), THETA_UP, psi, name
-        hs = self._handle('strike', psi, tgt, self.theta_hit)   # handle at the hit
+
+        # Calculate the final handle position.
+        finalHandle = self._handle('strike', psi, tgt, self.theta_hit)
+
         if name == 'strike':
-            # Raised -> hit, blade swinging forward and down.
-            h = self._handle('raised', psi) + (hs - self._handle('raised', psi)) * s
-            return tgt, h, THETA_UP + (self.theta_hit - THETA_UP) * s, psi, name
+            raisedHandle = self._handle('raised', psi)
+
+            handlePosition = raisedHandle + (finalHandle - raisedHandle) * s
+            bladeAngle = THETA_UP + (self.theta_hit - THETA_UP) * s
+
+            return tgt, handlePosition, bladeAngle, psi, name
+
+        # Hold the final position.
         if name == 'hit':
-            return tgt, hs, self.theta_hit, psi, name
-        # return
-        h = hs + (self._handle('ready', psi) - hs) * s
-        return tgt, h, self.theta_hit + (self.th_ready - self.theta_hit) * s, psi, name
+            return tgt, finalHandle, self.theta_hit, psi, name
+
+        # Return to ready position.
+        if name == 'return':
+            readyHandle = self._handle('ready', psi)
+
+            handlePosition = finalHandle + (readyHandle - finalHandle) * s
+            bladeAngle = self.theta_hit + (self.th_ready - self.theta_hit) * s
+
+            return tgt, handlePosition, bladeAngle, psi, name
+
+
+        ##############################################################
+        #3. TRANSITION BETWEEN VERTICAL AND HORIZONTAL MOTIONS
+        ##############################################################
+
+        # Return to standard forward-facing ready position.
+        if name == 'return_to_neutral':
+            robotHeading = self.ik.heading(tgt) * (1 - s)
+            return tgt, self._handle('ready', robotHeading), \
+                self.th_ready, robotHeading, name
+
+        # Hold the standard ready position.
+        if name == 'hold_neutral':
+            robotHeading = 0.0
+            return tgt, self._handle('ready', robotHeading), \
+                self.th_ready, robotHeading, name
+
+        # Reorient toward the same object.
+        if name == 'reorient':
+            robotHeading = self.ik.heading(tgt) * s
+            return tgt, self._handle('ready', robotHeading), \
+                self.th_ready, robotHeading, name
+
+        # Catch undefined phases instead of silently continuing.
+        raise ValueError(f"Unknown motion phase: {name}")
 
     # ------------------------------------------------------------------
     # Horizontal cut.  The motion is a feedforward posture: the arms blend
