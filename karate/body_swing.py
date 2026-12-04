@@ -7,7 +7,9 @@
                 (robot joints, the 6 virtual floating-base joints, and the
                  target's 3 slider joints, so RVIZ shows the target moving)
 
-   Parameter:   stance   'parallel' (default), 'left' or 'right' foot forward
+   Parameters:  model    '23' (default) or '29' (G1 with 3-joint wrists and
+                         a waist that also bends)
+                stance   'parallel' (default), 'left' or 'right' foot forward
                          In every stance, each target gets a vertical strike
                          and then a horizontal cut (right to left).
 
@@ -27,9 +29,10 @@ import numpy as np
 from ament_index_python.packages import get_package_share_directory as pkgdir   # find installed files
 from rclpy.executors             import ExternalShutdownException
 from rclpy.node                  import Node
+from rcl_interfaces.msg          import ParameterDescriptor
 from sensor_msgs.msg             import JointState
 
-from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, STANCES
+from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, STANCES, MODELS
 
 
 # Target head positions (x fwd, y left, z up) in meters, and what each shows.
@@ -54,8 +57,16 @@ class BodySwingNode(Node):
     def __init__(self):
         super().__init__('body_swing')          # ROS node name
 
+        # Robot model: '23' or '29' DOF (ros2 launch ... model:=29).
+        # (Dynamic typing: 'model:=29' arrives as an integer, '23' default is text.)
+        model = str(self.declare_parameter(
+            'model', '23', ParameterDescriptor(dynamic_typing=True)).value)
+        if model not in MODELS:
+            self.get_logger().error(f"model '{model}' unknown, use one of {tuple(MODELS)}")
+            raise SystemExit(1)
+
         # Read the installed URDF and build the whole-body IK from it.
-        urdf = os.path.join(pkgdir('karate'), 'urdf', 'g1_23dof_sword.urdf')
+        urdf = os.path.join(pkgdir('karate'), 'urdf', MODELS[model]['urdf'])
         with open(urdf, 'r') as f:
             self.ik = WholeBodyIK(f.read())
         K = self.ik.kin
@@ -69,7 +80,7 @@ class BodySwingNode(Node):
 
         # Plan the whole startup motion now (takes a few seconds), then play
         # it back: zero pose -> ready crouch -> (step into the stance).
-        self.get_logger().info(f"Planning the startup into the '{stance}' stance...")
+        self.get_logger().info(f"G1 {model} DOF: planning the startup into the '{stance}' stance...")
         self.startup, self.qready = self.ik.stance_startup(stance, TARGETS[0])
         self.tstart = len(self.startup) * 0.01          # startup duration (s)
         # The swing script works relative to the ready pose's handle and blade angle.

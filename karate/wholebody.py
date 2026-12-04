@@ -1,9 +1,10 @@
 '''wholebody.py
 
    Whole-body inverse kinematics for the G1 + sword: one big Jacobian with
-   ALL robot joints (6 virtual floating-base + 12 legs + waist + 10 arms =
-   29 columns), solved as a single weighted least-squares problem at every
-   time step (differential IK, integrated at 100 Hz).
+   ALL robot joints (6 virtual floating-base + 12 legs + waist + arms: 29
+   columns for the 23-DOF G1, 35 for the 29-DOF G1), solved as a single
+   weighted least-squares problem at every time step (differential IK,
+   integrated at 100 Hz).  See MODELS for what differs between the two.
 
    Each task k contributes rows   sqrt(w_k) * J_k qdot = sqrt(w_k) * (xdot_k + LAM*e_k)
    Each joint j contributes a     sqrt(mu_j) * qdot_j  = sqrt(mu_j) * KP*(qnom_j - q_j)
@@ -71,7 +72,9 @@ MU = {
     'hip_pitch': 0.5, 'knee': 0.5, 'ankle_pitch': 0.5, # sagittal legs
     'hip_roll': 1.0, 'hip_yaw': 2.0, 'ankle_roll': 2.0,# lateral legs
     'waist': 0.2,                                      # torso twist
+    'waist_tilt': 0.6,                                 # torso bend (29 DOF only)
     'arm': 0.02,                                       # arms (cheapest)
+    'wrist': 0.05,                                     # wrist pitch/yaw (29 DOF only)
 }
 # Realistic limits for the virtual pelvis tilt (the URDF allows +-86 deg):
 # lean back at most 26 deg, sideways at most 14 deg.  Forward stays free:
@@ -119,6 +122,37 @@ STEP_LIFT = 0.06    # foot clearance during the step (m)
 STEP_T    = (1.0, 1.0, 1.0, 0.5)     # shift COM, swing foot, settle, hold (s)
 STARTUP   = 3.0     # joint blend from the zero pose into the ready crouch (s)
 
+# Robot models.  Everything model-specific lives here; WholeBodyIK detects
+# the model from the URDF (the 29-DOF one has wrist pitch/yaw joints).
+#   hand      : hand links (the sword is fixed to the right one in the URDF)
+#   grip      : handle origin in the right-hand frame / left fist center in
+#               the left-hand frame (the left one is where the handle goes)
+#   wrists    : wrist joints per arm (after shoulder pitch/roll/yaw, elbow)
+#   theta_hit : preferred blade angle at the vertical hit (deg from vertical)
+#   hcut_elev : blade elevation during the horizontal cut (deg above level)
+#   hcut_dz   : horizontal cut aim point below the head center (m)
+MODELS = {
+    '23': {'urdf': 'g1_23dof_sword.urdf',
+           'hand': {'right': 'right_wrist_roll_rubber_hand',
+                    'left': 'left_wrist_roll_rubber_hand'},
+           'grip': {'right': GRIP['right'], 'left': GRIP['left']},
+           'wrists': ['wrist_roll'],
+           'theta_hit': THETA_HIT, 'hcut_elev': HCUT_ELEV, 'hcut_dz': HCUT_DZ},
+    # 29 DOF: wrist pitch and yaw (+-92 deg) and waist roll/pitch (+-30 deg).
+    # With wrist pitch = yaw = 0 its arm is identical to the 23-DOF arm (the
+    # grip point is 0.2005 m past the wrist roll joint in both), so the
+    # 23-DOF ready seed carries over.
+    '29': {'urdf': 'g1_29dof_sword.urdf',
+           'hand': {'right': 'right_rubber_hand', 'left': 'left_rubber_hand'},
+           'grip': {'right': np.array([0.075,  0.008, -0.04]),
+                    'left':  np.array([0.075, -0.008,  0.00])},
+           'wrists': ['wrist_roll', 'wrist_pitch', 'wrist_yaw'],
+           # The wrists free the blade angle: the vertical strike can finish
+           # flatter (80 deg from vertical) and the horizontal cut can hold the
+           # blade nearly level (10 deg).  Chosen from simulation sweeps.
+           'theta_hit': 80.0, 'hcut_elev': 10.0, 'hcut_dz': HCUT_DZ},
+}
+
 # Joint name groups (as in the URDF).
 ROBOT_BASE = ['base_x_joint', 'base_y_joint', 'base_z_joint',
               'base_yaw_joint', 'base_pitch_joint', 'base_roll_joint']
@@ -160,14 +194,23 @@ def group_of(name):
     for g in ('hip_pitch', 'hip_roll', 'hip_yaw', 'knee', 'ankle_pitch', 'ankle_roll'):
         if g in name:
             return g                    # leg joints (left and right share a cost)
+    if name in ('waist_roll_joint', 'waist_pitch_joint'):
+        return 'waist_tilt'             # 29 DOF: torso bends over the hips
     if name.startswith('waist'):
         return 'waist'
-    return 'arm'                        # everything else: shoulders, elbows, wrists
+    if 'wrist_pitch' in name or 'wrist_yaw' in name:
+        return 'wrist'                  # 29 DOF: the extra wrist joints
+    return 'arm'                        # everything else: shoulders, elbows, wrist roll
 
 
 class WholeBodyIK:
     def __init__(self, urdf_xml):
         K = self.kin = Kinematics(urdf_xml)
+        # Which robot model this URDF is (see MODELS).
+        self.model = '29' if 'right_wrist_pitch_joint' in K.index else '23'
+        self.M = MODELS[self.model]
+        self.hand = self.M['hand']
+        self.grip = {k: np.asarray(v, dtype=float) for k, v in self.M['grip'].items()}
         # Links that belong to the robot (+ sword), for the center of mass.
         self.robotlinks = [l for l in K.mass if not l.startswith('target')]
         # Columns of the big Jacobian: every movable joint except the target's.
@@ -176,7 +219,7 @@ class WholeBodyIK:
         # Base motion cost of each active joint (before the joint-limit boost).
         self.mu0 = np.array([MU[group_of(K.jointnames[i])] for i in self.active])
         self.groups = [group_of(K.jointnames[i]) for i in self.active]
-        self.isarm = np.array([g == 'arm' for g in self.groups])
+        self.isarm = np.array([g in ('arm', 'wrist') for g in self.groups])
         self.iswaist = np.array([group_of(K.jointnames[i]) == 'waist' for i in self.active])
         # Joint limits used by the IK: the URDF's, with the pelvis tilt tightened.
         self.qmin, self.qmax = K.qmin.copy(), K.qmax.copy()
@@ -186,6 +229,11 @@ class WholeBodyIK:
         # Feet start where they are in the standing (all-zero) pose.
         fk = K.fk_all(np.zeros(K.N))
         self.set_feet({f: fk.T[f].copy() for f in FEET})
+
+    def arms(self, side):
+        '''Arm joint names for one side (shoulder, elbow, this model's wrists).'''
+        return (armjoints(side)[:4] +
+                [f'{side}_{w}_joint' for w in self.M['wrists']])
 
     def set_feet(self, feet):
         '''Planted foot poses, mid-feet point F (on the ground).'''
@@ -268,12 +316,12 @@ class WholeBodyIK:
             add(Jw, eR(Td[:3, :3], T[:3, :3]), W_FEET)         # foot orientation (3 rows)
 
         # 2. Left hand on the handle (relative to the sword).
-        Th, TL = fk.T['sword_handle_link'], fk.T['left_wrist_roll_rubber_hand']
+        Th, TL = fk.T['sword_handle_link'], fk.T[self.hand['left']]
         if goal.get('grip', True):
             ph = Th[:3, :3] @ np.array([0, 0, LEFT_ON_HANDLE]) + Th[:3, 3]  # spot on the handle
-            pL = TL[:3, :3] @ GRIP['left'] + TL[:3, 3]                     # left fist center
+            pL = TL[:3, :3] @ self.grip['left'] + TL[:3, 3]                # left fist center
             Jvh, Jwh = fk.jac('sword_handle_link', ph)
-            JvL, JwL = fk.jac('left_wrist_roll_rubber_hand', pL)
+            JvL, JwL = fk.jac(self.hand['left'], pL)
             # Relative position: the handle spot and the fist move together.
             add(Jvh - JvL, pL - ph, W_GRIP)      # d/dt(ph - pL) = -LAM*(ph-pL)
             # Relative axis: the fist's z axis lines up with the handle axis.
@@ -391,7 +439,8 @@ class WholeBodyIK:
         K = self.kin
         q = np.zeros(K.N)
         for s in ('right', 'left'):
-            q[[K.index[n] for n in armjoints(s)]] = READY_SEED[s]   # known grip pose
+            # Known grip pose (any extra 29-DOF wrist joints start at zero).
+            q[[K.index[n] for n in armjoints(s)]] = READY_SEED[s]
             # Start with the knees slightly bent: straight legs are singular.
             q[K.index[f'{s}_hip_pitch_joint']] = -0.15
             q[K.index[f'{s}_knee_joint']] = 0.30
@@ -494,7 +543,7 @@ class WholeBodyIK:
            once by bounded least squares from qbase's arms.'''
         K = self.kin
         idx = [K.index['waist_yaw_joint']] + [K.index[n] for n in
-                                               armjoints('right') + armjoints('left')]
+                                               self.arms('right') + self.arms('left')]
         lo, hi = self.qmin[idx], self.qmax[idx]
         x0 = qbase[idx]
 
@@ -502,9 +551,9 @@ class WholeBodyIK:
             q = qbase.copy()
             q[idx] = x
             fk = K.fk_all(q)
-            Th, TL = fk.T['sword_handle_link'], fk.T['left_wrist_roll_rubber_hand']
+            Th, TL = fk.T['sword_handle_link'], fk.T[self.hand['left']]
             ph = Th[:3, :3] @ np.array([0, 0, LEFT_ON_HANDLE]) + Th[:3, 3]
-            pL = TL[:3, :3] @ GRIP['left'] + TL[:3, 3]
+            pL = TL[:3, :3] @ self.grip['left'] + TL[:3, 3]
             return np.r_[10 * (ph - pL),                 # left hand on the handle
                          3 * (TL[:3, 2] - Th[:3, 2]),    # ... along it
                          3 * (a - Th[:3, 2]),            # blade direction
@@ -550,21 +599,23 @@ class SwingScript:
         self.h_ready = ready_handle - self.F      # handle rel. to mid-feet (psi = 0)
         self.th_ready = ready_theta
         self.horizontal = horizontal              # also do a horizontal cut per target
+        self.theta_hit = ik.M['theta_hit']        # this model's swing angles
+        self.hcut_elev = ik.M['hcut_elev']
+        self.hcut_dz = ik.M['hcut_dz']
         self.phases = self.PHASES + (self.HPHASES if horizontal else [])
         self.period = sum(T for _, T in self.phases)   # one full target cycle (s)
         if horizontal:
             # Arm shape for the cut (blade tilted HCUT_ELEV, hands in front),
             # solved once for the first target straight ahead, torso upright.
             # During the cut the arms hold this shape; the body turns.
-            from karate.swingplanner import armjoints as _arms
             K = ik.kin
             self.qready = qready
-            self.armidx = [K.index[n] for n in _arms('right') + _arms('left')]
+            self.armidx = [K.index[n] for n in ik.arms('right') + ik.arms('left')]
             self.waist = K.index['waist_yaw_joint']
             tgt = self.targets[0]
-            el = np.radians(HCUT_ELEV)
+            el = np.radians(self.hcut_elev)
             a0 = np.array([np.cos(el), 0.0, np.sin(el)])
-            h0 = np.array([tgt[0], 0.0, tgt[2] + HCUT_DZ]) - HCUT_S * a0
+            h0 = np.array([tgt[0], 0.0, tgt[2] + self.hcut_dz]) - HCUT_S * a0
             self.qcut = ik.arm_shape(qready, h0, a0)
             self.offsets = {}                      # per swing: path shift onto the target
 
@@ -608,16 +659,16 @@ class SwingScript:
             return tgt, h, self.th_ready + (THETA_UP - self.th_ready) * s, psi, name
         if name == 'pause':
             return tgt, self._handle('raised', psi), THETA_UP, psi, name
-        hs = self._handle('strike', psi, tgt, THETA_HIT)   # handle at the hit
+        hs = self._handle('strike', psi, tgt, self.theta_hit)   # handle at the hit
         if name == 'strike':
             # Raised -> hit, blade swinging forward and down.
             h = self._handle('raised', psi) + (hs - self._handle('raised', psi)) * s
-            return tgt, h, THETA_UP + (THETA_HIT - THETA_UP) * s, psi, name
+            return tgt, h, THETA_UP + (self.theta_hit - THETA_UP) * s, psi, name
         if name == 'hit':
-            return tgt, hs, THETA_HIT, psi, name
+            return tgt, hs, self.theta_hit, psi, name
         # return
         h = hs + (self._handle('ready', psi) - hs) * s
-        return tgt, h, THETA_HIT + (self.th_ready - THETA_HIT) * s, psi, name
+        return tgt, h, self.theta_hit + (self.th_ready - self.theta_hit) * s, psi, name
 
     # ------------------------------------------------------------------
     # Horizontal cut.  The motion is a feedforward posture: the arms blend
@@ -666,7 +717,7 @@ class SwingScript:
                 t0 += T
             t_imp = t0 + dict(self.phases)['hcut'] / 2     # ... middle of its cut
             tgt = self.targets[k % len(self.targets)]
-            aim = tgt + np.array([0, 0, HCUT_DZ])
+            aim = tgt + np.array([0, 0, self.hcut_dz])
             self.offsets[k] = aim - self._hrigid(t_imp)[2]
         return self.offsets[k]
 
@@ -703,7 +754,7 @@ class SwingScript:
         k, name, _, _ = self.phase(t)
         tgt = self.targets[k % len(self.targets)]
         if name in dict(self.HPHASES):
-            return tgt + np.array([0, 0, HCUT_DZ]), HCUT_S
+            return tgt + np.array([0, 0, self.hcut_dz]), HCUT_S
         return tgt, CUT_S
 
     def goal(self, t, dt):
