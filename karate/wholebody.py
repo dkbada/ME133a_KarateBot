@@ -10,11 +10,24 @@
    "motion cost" row (posture), so cheap joints (arms) move first and
    expensive ones (legs, pelvis tilt) only when the tasks require it.
 
+   STANCE: the robot starts with its feet side by side and can step into a
+   staggered stance (left or right foot forward) at startup, by the same IK:
+   shift the COM over the support foot, swing the other foot forward along
+   an arc, then re-center the COM over the new, longer support polygon.
+
+   HORIZONTAL CUT (all stances): after each vertical strike, the
+   robot winds up with the blade to its right and sweeps it level through
+   the dummy's neck to the left.  The wrists only roll, so the blade stays
+   tilted up HCUT_ELEV while the cut point travels level.  The waist drives
+   the sweep: a feedforward posture (arms in a pre-solved cut shape, waist
+   turning) gives the desired path, and the tasks add any extra reach.
+
    TASKS (weight)                                       rows
      feet planted: position + orientation    (5000)     12
-     left hand on the handle: pos + axis     (5000)      6 (axis projected)
-     balance: COM over the feet (deadband)   (3000)      2
-     balance: COM toward mid-feet            (  10)      2
+     left hand on the handle: pos + axis    (20000)      6 (axis projected)
+     balance: COM inside support polygon     (3000)      1 per violated edge
+              (convex hull of the feet, shrunk by COM_MARGIN; deadband)
+     balance: COM toward polygon center      (  10)      2
      chest faces the swing plane (torso yaw) (  20)      1
      blade cut point on its path / target    (100 strike, 20 otherwise)   3
      blade stays in the swing plane          (  50)      1
@@ -24,23 +37,27 @@
 
 import numpy as np
 
-from karate.g1kin import Kinematics, Rotn, cross
+from karate.g1kin import Kinematics, Rotn, cross            # FK, Jacobians, helpers
+from scipy.optimize import least_squares    # used once, for the cut's arm shape
+
 from karate.swingplanner import (READY_SEED, READY_THETA, READY_HANDLE,
-                                 armjoints, GRIP, LEFT_ON_HANDLE)
+                                 armjoints, GRIP, LEFT_ON_HANDLE)   # grip geometry
 
 
 ######################################################################
 # Weights (see the docstring).  Tune here.
-W_FEET   = 5000.0
-W_GRIP   = 5000.0
+# A task's rows are multiplied by sqrt(weight), so a weight 100x larger
+# makes that task's error 100x more expensive in the least squares.
+W_FEET   = 5000.0     # feet stay planted (effectively a hard constraint)
+W_GRIP   = 20000.0    # left hand stays on the handle (hard)
 W_COM    = 3000.0     # COM outside the support box (near-hard)
 W_COM_C  = 10.0       # gentle pull of the COM to the middle of the feet
 W_FACE   = 20.0       # chest faces the swing plane
 CUT_EMAX = 0.05       # cap the cut point error used for feedback (m)
-W_CUT    = {'strike': 100.0, 'other': 20.0}
-W_PLANE  = 50.0
-W_SWING  = 5.0
-W_EDGE   = 2.0
+W_CUT    = {'strike': 100.0, 'other': 20.0}   # cut point task, by phase
+W_PLANE  = 50.0       # blade stays in the vertical swing plane
+W_SWING  = 5.0        # preferred blade angle within the plane (soft)
+W_EDGE   = 2.0        # blade edge (not the flat) leads the cut (soft)
 
 LAM = 35.0          # task error feedback gain (1/s)
 KP  = 2.0           # posture pull toward the ready stance (1/s)
@@ -56,6 +73,10 @@ MU = {
     'waist': 0.2,                                      # torso twist
     'arm': 0.02,                                       # arms (cheapest)
 }
+# Realistic limits for the virtual pelvis tilt (the URDF allows +-86 deg):
+# lean back at most 26 deg, sideways at most 14 deg.  Forward stays free:
+# the balance task already limits it.
+BASE_LIMITS = {'base_pitch_joint': (-0.45, 1.5), 'base_roll_joint': (-0.25, 0.25)}
 LIMIT_ZONE = 0.10   # within 10% of a joint's range from a limit ...
 LIMIT_GAIN = 400.0  # ... its motion cost rises steeply
 
@@ -65,70 +86,140 @@ CROUCH     = 0.05   # ready stance lowers the pelvis 5 cm (knees bent)
 THETA_UP   = -40.0  # raised blade angle (deg from vertical, + = forward)
 THETA_HIT  = 55.0   # preferred blade angle at the hit
 RAISE_DXZ  = np.array([-0.08, 0.32])    # handle offset, ready -> raised
-# Balance: allowed COM box relative to the mid-feet point (x fwd, y left).
-COM_X = (-0.01, 0.07)
-COM_Y = (-0.03, 0.03)
+# Horizontal cut (all stances): the contact point sweeps level
+# through the dummy's neck, the sword turning about the body's vertical axis.
+# The blade cannot be held level: the wrists only roll, so the handle stays
+# perpendicular to both forearms, and with the hands in front of the body
+# the blade must point at least ~40 deg above horizontal.  So the blade
+# sweeps a shallow cone, tilted up HCUT_ELEV, while the cut travels level.
+HCUT_S     = CUT_S  # contact point up the blade (same as the vertical strike)
+HCUT_ELEV  = 40.0   # blade elevation above horizontal during the cut (deg)
+HCUT_DZ    = -0.11  # aim point: the neck, 0.11 m below the head center
+HSWEEP     = 50.0   # sweep from 50 deg right of the target to 50 deg left (deg)
+HFACE      = 1.0    # chest turns with the blade (fraction of the sweep angle):
+                    # the waist and hips drive the cut, the arms hold their shape
+HARM_MU    = 25.0   # during the horizontal cut, arms (and waist) are this much
+                    # more reluctant to leave the feedforward posture
+# During the horizontal cut the hips stay square and the pelvis level: these
+# joint groups get this much more expensive, so the waist does the turning.
+HMU_SCALE  = {'base_yaw': 10.0, 'hip_yaw': 10.0, 'base_roll': 10.0}
+# Balance: the COM must stay inside the support polygon (convex hull of
+# the foot contact points), shrunk by this margin.
+COM_MARGIN = 0.04
+# Foot sole contact points in the ankle-roll frame (from the URDF).
+FOOT_CORNERS = np.array([[-0.05, 0.025, -0.03], [-0.05, -0.025, -0.03],
+                         [ 0.12, 0.030, -0.03], [ 0.12, -0.030, -0.03]])
 
+# Stances: which foot steps forward, and how far.
+STANCES = ('parallel', 'left', 'right')
+STEP_LEN  = 0.22    # forward step (m)
+STEP_DROP = 0.04    # extra pelvis drop for the staggered stance (m)
+COM_MARGIN_1 = 0.01 # smaller margin when standing on one (narrow) foot
+STEP_LIFT = 0.06    # foot clearance during the step (m)
+STEP_T    = (1.0, 1.0, 1.0, 0.5)     # shift COM, swing foot, settle, hold (s)
+STARTUP   = 3.0     # joint blend from the zero pose into the ready crouch (s)
+
+# Joint name groups (as in the URDF).
 ROBOT_BASE = ['base_x_joint', 'base_y_joint', 'base_z_joint',
               'base_yaw_joint', 'base_pitch_joint', 'base_roll_joint']
 LEGS = [f'{s}_{j}_joint' for s in ('left', 'right')
         for j in ('hip_pitch', 'hip_roll', 'hip_yaw', 'knee', 'ankle_pitch', 'ankle_roll')]
-TARGET_JOINTS = ['target_x_joint', 'target_y_joint', 'target_z_joint']
+TARGET_JOINTS = ['target_x_joint', 'target_y_joint', 'target_z_joint']   # not robot joints
 TARGET_HOME = np.array([0.84, 0.0, 1.31])     # target joints all zero
-FEET = ['left_ankle_roll_link', 'right_ankle_roll_link']
+FEET = ['left_ankle_roll_link', 'right_ankle_roll_link']   # the foot links
 
 
 def Roty(a):
+    '''Rotation by angle a (rad) about the y axis.'''
     return Rotn([0, 1, 0], a)
 
 
 def Rotz(a):
+    '''Rotation by angle a (rad) about the z axis.'''
     return Rotn([0, 0, 1], a)
 
 
 def eR(Rd, R):
     '''Orientation error (axis*angle, small-angle form).'''
+    # Rotating R by this vector (as an angular velocity) turns it toward Rd.
     return 0.5 * (cross(R[:, 0], Rd[:, 0]) + cross(R[:, 1], Rd[:, 1]) +
                   cross(R[:, 2], Rd[:, 2]))
 
 
 def blade_dir(theta_deg, psi):
     '''Blade direction: tilted theta forward in the swing plane facing psi.'''
+    # Start pointing up (z), tilt forward about y by theta, then turn the
+    # whole swing plane about the vertical by the heading psi.
     return Rotz(psi) @ Roty(np.radians(theta_deg)) @ np.array([0, 0, 1.0])
 
 
 def group_of(name):
+    '''Motion-cost group (key into MU) of a joint name.'''
     if name.startswith('base_'):
-        return name[:-6]
+        return name[:-6]                # 'base_pitch_joint' -> 'base_pitch'
     for g in ('hip_pitch', 'hip_roll', 'hip_yaw', 'knee', 'ankle_pitch', 'ankle_roll'):
         if g in name:
-            return g
+            return g                    # leg joints (left and right share a cost)
     if name.startswith('waist'):
         return 'waist'
-    return 'arm'
+    return 'arm'                        # everything else: shoulders, elbows, wrists
 
 
 class WholeBodyIK:
     def __init__(self, urdf_xml):
         K = self.kin = Kinematics(urdf_xml)
+        # Links that belong to the robot (+ sword), for the center of mass.
         self.robotlinks = [l for l in K.mass if not l.startswith('target')]
+        # Columns of the big Jacobian: every movable joint except the target's.
         self.active = [i for i, n in enumerate(K.jointnames) if n not in TARGET_JOINTS]
-        self.tidx = [K.index[n] for n in TARGET_JOINTS]
+        self.tidx = [K.index[n] for n in TARGET_JOINTS]    # where the target sits in q
+        # Base motion cost of each active joint (before the joint-limit boost).
         self.mu0 = np.array([MU[group_of(K.jointnames[i])] for i in self.active])
+        self.groups = [group_of(K.jointnames[i]) for i in self.active]
+        self.isarm = np.array([g == 'arm' for g in self.groups])
+        self.iswaist = np.array([group_of(K.jointnames[i]) == 'waist' for i in self.active])
+        # Joint limits used by the IK: the URDF's, with the pelvis tilt tightened.
+        self.qmin, self.qmax = K.qmin.copy(), K.qmax.copy()
+        for n, (lo, hi) in BASE_LIMITS.items():
+            self.qmin[K.index[n]], self.qmax[K.index[n]] = lo, hi
 
-        # Feet stay where they are in the standing (all-zero) pose.
+        # Feet start where they are in the standing (all-zero) pose.
         fk = K.fk_all(np.zeros(K.N))
-        self.feet = {f: fk.T[f].copy() for f in FEET}
-        mid = 0.5 * (fk.T[FEET[0]][:3, 3] + fk.T[FEET[1]][:3, 3])
-        self.F = np.array([mid[0], mid[1], 0.0])         # mid-feet on the ground
+        self.set_feet({f: fk.T[f].copy() for f in FEET})
+
+    def set_feet(self, feet):
+        '''Planted foot poses, mid-feet point F (on the ground).'''
+        self.feet = {f: T.copy() for f, T in feet.items()}
+        mid = 0.5 * (self.feet[FEET[0]][:3, 3] + self.feet[FEET[1]][:3, 3])
+        self.F = np.array([mid[0], mid[1], 0.0])    # reference point for headings
+
+    @staticmethod
+    def support_polygon(feet):
+        '''Convex hull (counter-clockwise, 2D) of the given foot poses.'''
+        # Every foot's four sole corners, in world xy.
+        pts = np.vstack([(FOOT_CORNERS @ T[:3, :3].T + T[:3, 3])[:, :2]
+                         for T in feet])
+        pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]   # sort by x, then y
+        def half(P):
+            # Monotone-chain half hull: keep only left turns.
+            h = []
+            for p in P:
+                while len(h) >= 2 and np.cross(h[-1] - h[-2], p - h[-2]) <= 0:
+                    h.pop()             # drop points that would make a right turn
+                h.append(p)
+            return h
+        lower, upper = half(pts), half(pts[::-1])
+        return np.array(lower[:-1] + upper[:-1])        # join the two halves
 
     # ------------------------------------------------------------------
     def target_q(self, q, ptarget):
+        '''Copy of q with the target's slider joints set to put the head at ptarget.'''
         q = q.copy()
         q[self.tidx] = np.asarray(ptarget) - TARGET_HOME
         return q
 
     def heading(self, ptarget):
+        '''Yaw angle (rad) from the mid-feet point to the target.'''
         d = np.asarray(ptarget) - self.F
         return np.arctan2(d[1], d[0])
 
@@ -140,74 +231,111 @@ class WholeBodyIK:
              psi         : swing plane heading
              wcut        : weight of the cut point task
              pelvis_z    : optional desired pelvis height (ready computation)
+             feet        : optional {foot: (T_desired, v_desired)} (stepping)
+             support     : optional list of feet supporting the body
+             com_xy, wcom: optional COM target (xy) and its weight
+             com_margin  : optional support polygon margin
+             grip        : False to switch off the left-hand grip task
+             qnomdot     : optional velocity of a moving posture target
+             cut_s       : optional cut point distance up the blade (m)
+             n           : optional swing plane normal (default: vertical
+                           plane facing psi; the horizontal cut uses z)
+             face        : optional chest heading (default: psi)
+             arm_mu      : optional multiplier on the arms' and waist's motion cost
+             qnom        : optional posture target (overrides the argument)
+             mu_scale    : optional {joint group: multiplier} on motion costs
         '''
         K, A = self.kin, self.active
-        fk = K.fk_all(q)
-        rows, rhs, wts = [], [], []
+        fk = K.fk_all(q)                        # all link poses for this q (once)
+        rows, rhs, wts = [], [], []             # stacked Jacobian rows / right-hand sides
 
         def add(J, e, w, ff=None):
+            # Add one task: rows sqrt(w)*J (active columns only) and the
+            # desired value sqrt(w)*(feedforward velocity + LAM * error).
             J = np.atleast_2d(J)[:, A]
             e = np.atleast_1d(e)
             rows.append(np.sqrt(w) * J)
             rhs.append(np.sqrt(w) * ((0 if ff is None else np.atleast_1d(ff)) + LAM * e))
 
-        # 1. Feet planted.
+        # 1. Feet planted (or following a stepping trajectory).
+        feetd = goal.get('feet') or {}          # feet with a moving target (stepping)
         for f in FEET:
+            # Desired pose/velocity: the stepping target, else stay planted.
+            Td, vd = feetd.get(f, (self.feet[f], np.zeros(3)))
             T = fk.T[f]
             Jv, Jw = fk.jac(f, T[:3, 3])
-            add(Jv, self.feet[f][:3, 3] - T[:3, 3], W_FEET)
-            add(Jw, eR(self.feet[f][:3, :3], T[:3, :3]), W_FEET)
+            add(Jv, Td[:3, 3] - T[:3, 3], W_FEET, vd)          # foot position (3 rows)
+            add(Jw, eR(Td[:3, :3], T[:3, :3]), W_FEET)         # foot orientation (3 rows)
 
         # 2. Left hand on the handle (relative to the sword).
         Th, TL = fk.T['sword_handle_link'], fk.T['left_wrist_roll_rubber_hand']
-        ph = Th[:3, :3] @ np.array([0, 0, LEFT_ON_HANDLE]) + Th[:3, 3]
-        pL = TL[:3, :3] @ GRIP['left'] + TL[:3, 3]
-        Jvh, Jwh = fk.jac('sword_handle_link', ph)
-        JvL, JwL = fk.jac('left_wrist_roll_rubber_hand', pL)
-        add(Jvh - JvL, pL - ph, W_GRIP)          # rows: d/dt(ph - pL) = -LAM*(ph-pL)
-        zL, zh = TL[:3, 2], Th[:3, 2]
-        P = np.eye(3) - np.outer(zL, zL)
-        add(P @ (JwL - Jwh), cross(zL, zh), W_GRIP)
+        if goal.get('grip', True):
+            ph = Th[:3, :3] @ np.array([0, 0, LEFT_ON_HANDLE]) + Th[:3, 3]  # spot on the handle
+            pL = TL[:3, :3] @ GRIP['left'] + TL[:3, 3]                     # left fist center
+            Jvh, Jwh = fk.jac('sword_handle_link', ph)
+            JvL, JwL = fk.jac('left_wrist_roll_rubber_hand', pL)
+            # Relative position: the handle spot and the fist move together.
+            add(Jvh - JvL, pL - ph, W_GRIP)      # d/dt(ph - pL) = -LAM*(ph-pL)
+            # Relative axis: the fist's z axis lines up with the handle axis.
+            # Projected with P so rotation about the fist's own axis is free.
+            zL, zh = TL[:3, 2], Th[:3, 2]
+            P = np.eye(3) - np.outer(zL, zL)
+            add(P @ (JwL - Jwh), cross(zL, zh), W_GRIP)
 
-        # 3. Balance: COM inside the box over the feet (deadband).
-        c = fk.com(self.robotlinks)
-        rel = c[:2] - self.F[:2]
-        clamp = np.array([np.clip(rel[0], *COM_X), np.clip(rel[1], *COM_Y)])
-        Jc = fk.comjac(self.robotlinks)[:2]
-        add(Jc, clamp - rel, W_COM)
-        mid = np.array([np.mean(COM_X), np.mean(COM_Y)])
-        add(Jc, mid - rel, W_COM_C)
+        # 3. Balance: COM inside the support polygon (deadband per edge),
+        #    plus a gentle pull toward its center.
+        c = fk.com(self.robotlinks)[:2]          # COM, ground projection (x, y)
+        Jc = fk.comjac(self.robotlinks)[:2]      # its 2xN Jacobian
+        support = goal.get('support', FEET)      # which feet carry the weight
+        poly = self.support_polygon([feetd.get(f, (self.feet[f],))[0] for f in support])
+        for i in range(len(poly)):
+            p0, p1 = poly[i], poly[(i + 1) % len(poly)]   # one edge
+            t = (p1 - p0) / np.linalg.norm(p1 - p0)       # edge direction
+            n = np.array([t[1], -t[0]])              # outward normal (ccw)
+            # How far the COM is past the shrunk edge (positive = too far).
+            viol = n @ (c - p0) + goal.get('com_margin', COM_MARGIN)
+            if viol > 0:
+                add(n @ Jc, -viol, W_COM)        # push it back (only when violated)
+        cxy = goal.get('com_xy', poly.mean(axis=0))   # preferred COM location
+        add(Jc, cxy - c, goal.get('wcom', W_COM_C))
 
         # 4. Sword: cut point and blade direction.
-        a = Th[:3, 2]
-        pc = Th[:3, :3] @ np.array([0, 0, CUT_S]) + Th[:3, 3]
-        Jvc, _ = fk.jac('sword_handle_link', pc)
-        _, Jw = fk.jac('sword_handle_link', Th[:3, 3])
+        a = Th[:3, 2]                            # current blade direction (handle z)
+        cut_s = goal.get('cut_s', CUT_S)         # which point on the blade does the cutting
+        pc = Th[:3, :3] @ np.array([0, 0, cut_s]) + Th[:3, 3]   # current cut point
+        Jvc, _ = fk.jac('sword_handle_link', pc) # cut point Jacobian
+        _, Jw = fk.jac('sword_handle_link', Th[:3, 3])          # sword angular Jacobian
         if goal.get('cut') is not None:
-            e = goal['cut'] - pc
+            e = goal['cut'] - pc                 # cut point error
             ne = np.linalg.norm(e)
-            if ne > CUT_EMAX:               # out of reach: pull, but not harder
-                e = e * CUT_EMAX / ne
-            add(Jvc, e, goal['wcut'], goal.get('cutdot'))
+            ff = goal.get('cutdot')              # path velocity (feedforward)
+            if ne > CUT_EMAX:               # out of reach: pull, but not harder,
+                e = e * CUT_EMAX / ne       # and fade out the path velocity
+                if ff is not None:
+                    ff = ff * max(0.0, 1.0 - (ne - CUT_EMAX) / CUT_EMAX)
+            add(Jvc, e, goal['wcut'], ff)
         if goal.get('a') is not None:
-            ad = goal['a']
-            n = Rotz(goal['psi']) @ np.array([0, 1.0, 0])      # swing plane normal
-            m = cross(n, ad)
-            err = cross(a, ad)
+            ad = goal['a']                       # desired blade direction
+            n = goal.get('n')                    # swing plane normal (given, or ...)
+            if n is None:                        # ... the vertical plane facing psi
+                n = Rotz(goal['psi']) @ np.array([0, 1.0, 0])
+            m = cross(n, ad)                     # in-plane axis that tilts the blade out
+            err = cross(a, ad)                   # rotation that turns a onto ad
             wd = cross(ad, goal.get('adot', np.zeros(3)))   # desired ang. vel.
-            add(n @ Jw, n @ err, W_SWING, n @ wd)
-            add(m @ Jw, m @ err, W_PLANE, m @ wd)
-            yh = Th[:3, 1]
-            ns = n if yh @ n >= 0 else -n
-            add(ad @ Jw, ad @ cross(yh, ns), W_EDGE)
+            add(n @ Jw, n @ err, W_SWING, n @ wd)   # swing angle within the plane (soft)
+            add(m @ Jw, m @ err, W_PLANE, m @ wd)   # stay in the plane (firm)
+            yh = Th[:3, 1]                       # handle y = across the flat of the blade
+            ns = n if yh @ n >= 0 else -n        # pick the nearer of +-normal
+            add(ad @ Jw, ad @ cross(yh, ns), W_EDGE)   # roll so the edge leads (soft)
 
         # 5. Chest faces the swing plane (torso heading -> psi).
-        if goal.get('psi') is not None:
+        if goal.get('face', goal.get('psi')) is not None:
             Tt = fk.T['torso_link']
-            yaw = np.arctan2(Tt[1, 0], Tt[0, 0])
-            e = (goal['psi'] - yaw + np.pi) % (2 * np.pi) - np.pi
+            yaw = np.arctan2(Tt[1, 0], Tt[0, 0])                  # torso heading
+            face = goal.get('face', goal.get('psi'))             # desired chest heading
+            e = (face - yaw + np.pi) % (2 * np.pi) - np.pi       # wrapped to +-pi
             _, Jwt = fk.jac('torso_link', Tt[:3, 3])
-            add(Jwt[2], e, W_FACE)
+            add(Jwt[2], e, W_FACE)               # yaw rate row only
 
         # 6. Optional pelvis height (used to set up the ready crouch).
         if goal.get('pelvis_z') is not None:
@@ -216,14 +344,20 @@ class WholeBodyIK:
             add(Jv[2], goal['pelvis_z'] - Tp[2, 3], 100.0)
 
         # 7. Posture / motion cost, rising near joint limits.
-        qa, lo, hi = q[A], K.qmin[A], K.qmax[A]
-        d = np.minimum(qa - lo, hi - qa) / (hi - lo)
+        qa, lo, hi = q[A], self.qmin[A], self.qmax[A]
+        d = np.minimum(qa - lo, hi - qa) / (hi - lo)     # distance to limit (fraction of range)
         mu = self.mu0 * (1 + LIMIT_GAIN * np.clip(LIMIT_ZONE - d, 0, None)**2)
-        rows.append(np.diag(np.sqrt(mu)))
-        rhs.append(np.sqrt(mu) * KP * (qnom[A] - qa))
+        stiff = self.isarm | self.iswaist          # arms + waist (horizontal cut)
+        mu = mu * np.where(stiff, goal.get('arm_mu', 1.0), 1.0)   # optional stiffening
+        if goal.get('mu_scale'):                  # optional per-group cost changes
+            mu = mu * np.array([goal['mu_scale'].get(g, 1.0) for g in self.groups])
+        rows.append(np.diag(np.sqrt(mu)))        # one row per joint
+        qnd = goal.get('qnomdot')                # optional moving posture target
+        qnom = goal.get('qnom', qnom)             # optional phase-specific posture
+        rhs.append(np.sqrt(mu) * ((0 if qnd is None else qnd[A]) + KP * (qnom[A] - qa)))
 
-        Abig = np.vstack(rows)
-        b = np.concatenate(rhs)
+        Abig = np.vstack(rows)                   # the big weighted Jacobian
+        b = np.concatenate(rhs)                  # and its right-hand side
 
         # Solve, enforcing joint limits as an active set: any joint that
         # would cross a limit is stopped exactly at it, and the remaining
@@ -231,21 +365,21 @@ class WholeBodyIK:
         # afterwards, which would silently break the hard tasks).
         lo_v = (lo + 1e-4 - qa) / dt            # allowed velocity range
         hi_v = (hi - 1e-4 - qa) / dt
-        fixed = np.zeros(len(A), dtype=bool)
+        fixed = np.zeros(len(A), dtype=bool)    # joints pinned at a limit
         qdot = np.zeros(len(A))
         for _ in range(6):
             free = ~fixed
-            bb = b - Abig[:, fixed] @ qdot[fixed]
+            bb = b - Abig[:, fixed] @ qdot[fixed]            # move pinned joints to the rhs
             qdot[free] = np.linalg.lstsq(Abig[:, free], bb, rcond=None)[0]
-            over = free & ((qdot < lo_v) | (qdot > hi_v))
+            over = free & ((qdot < lo_v) | (qdot > hi_v))   # would cross a limit?
             if not over.any():
-                break
-            qdot[over] = np.clip(qdot[over], lo_v[over], hi_v[over])
+                break                                        # all within limits: done
+            qdot[over] = np.clip(qdot[over], lo_v[over], hi_v[over])   # stop at the limit
             fixed |= over
-        qdot = np.clip(qdot, lo_v, hi_v)
+        qdot = np.clip(qdot, lo_v, hi_v)        # final safety clip
 
         qn = q.copy()
-        qn[A] = qa + dt * qdot
+        qn[A] = qa + dt * qdot                   # integrate one time step
         return qn
 
     # ------------------------------------------------------------------
@@ -257,26 +391,135 @@ class WholeBodyIK:
         K = self.kin
         q = np.zeros(K.N)
         for s in ('right', 'left'):
-            q[[K.index[n] for n in armjoints(s)]] = READY_SEED[s]
+            q[[K.index[n] for n in armjoints(s)]] = READY_SEED[s]   # known grip pose
             # Start with the knees slightly bent: straight legs are singular.
             q[K.index[f'{s}_hip_pitch_joint']] = -0.15
             q[K.index[f'{s}_knee_joint']] = 0.30
             q[K.index[f'{s}_ankle_pitch_joint']] = -0.15
         q = self.target_q(q, ptarget)
-        a = blade_dir(READY_THETA, 0.0)
-        h = np.array([READY_HANDLE[0], 0.0, READY_HANDLE[1] - CROUCH])
+        a = blade_dir(READY_THETA, 0.0)          # blade 30 deg forward
+        h = np.array([READY_HANDLE[0], 0.0, READY_HANDLE[1] - CROUCH])   # handle position
         goal = {'pelvis_z': 0.793 - CROUCH, 'cut': h + CUT_S * a, 'wcut': 100.0,
                 'a': a, 'psi': 0.0}
         qnom = q.copy()
-        for _ in range(500):
+        for _ in range(500):                     # iterate until it settles
             q = self.step(q, 0.01, goal, qnom)
         return q
 
-    def tool(self, q):
-        '''Current handle pose, cut point, COM.'''
+    def stance_startup(self, stance, ptarget, dt=0.01):
+        '''Startup motion into the requested stance, as a list of joint
+           vectors at dt.  Blends from the zero pose into the side-by-side
+           ready crouch, then (for 'left'/'right') steps that foot forward
+           STEP_LEN by whole-body IK.  Updates the planted feet and returns
+           (trajectory, final ready configuration).'''
+        if stance not in STANCES:
+            raise ValueError(f'stance must be one of {STANCES}')
+        K = self.kin
+        q0 = self.target_q(np.zeros(K.N), ptarget)   # zero pose (standing straight)
+        qpar = self.ready_pose(ptarget)              # side-by-side ready crouch
+        # Blend into the ready crouch, through the IK so the feet stay flat
+        # on the floor (the grip switches on once the left hand arrives).
+        n = int(round(STARTUP / dt))
+        q, traj = q0.copy(), []
+        for i in range(n + 30):                  # + 0.3 s to settle with the grip on
+            t = (i + 1) * dt
+            s = quintic(t, STARTUP)              # blend fraction 0 -> 1
+            sd = (quintic(t + dt, STARTUP) - s) / dt   # its rate
+            goal = {'grip': t > STARTUP, 'qnomdot': (qpar - q0) * sd}
+            q = self.step(q, dt, goal, q0 + (qpar - q0) * s)   # posture follows the blend
+            traj.append(q)
+        if stance == 'parallel':
+            return traj, q                       # no step needed
+        qpar = q
+
+        swing = f'{stance}_ankle_roll_link'      # the foot that steps
+        stand = [f for f in FEET if f != swing][0]   # the foot that stays
+        T0 = self.feet[swing].copy()             # where the stepping foot starts
+        T1 = T0.copy()
+        T1[0, 3] += STEP_LEN                     # ... and where it lands
+        newfeet = dict(self.feet)
+        newfeet[swing] = T1
+
+        # Sword ready pose relative to the mid-feet point, moved with it.
+        Th, pc, c0 = self.tool(qpar)
+        a = Th[:3, 2]                            # keep the blade direction
+        rel = pc - self.F                        # cut point relative to mid-feet
+        Fnew = 0.5 * (T1[:3, 3] + self.feet[stand][:3, 3])   # new mid-feet point
+        Fnew[2] = 0.0
+        cstand = self.support_polygon([self.feet[stand]]).mean(axis=0)            # stance foot center
+        cnew = self.support_polygon([newfeet[f] for f in FEET]).mean(axis=0)     # new stance center
+
+        q = qpar.copy()
+        zp0 = self.kin.fk_all(qpar).T['pelvis'][2, 3]      # starting pelvis height
+        tshift, tswing, tsettle, thold = STEP_T
+        total = sum(STEP_T)
+        landed = False                           # becomes True once the foot is planted
+        for i in range(int(round(total / dt))):
+            t = (i + 1) * dt
+            goal = {'psi': 0.0, 'a': a, 'wcut': 20.0}
+            sw = quintic(t, total)                   # sword moves along
+            goal['cut'] = self.F + rel + (Fnew - self.F) * sw
+            goal['pelvis_z'] = zp0 - STEP_DROP * quintic(t, tshift + tswing)   # sink a bit
+            if t <= tshift:                         # 1. COM over stance foot
+                s = quintic(t, tshift)
+                goal['com_xy'] = c0[:2] + (cstand - c0[:2]) * s
+                goal['wcom'] = 300.0
+            elif t <= tshift + tswing:              # 2. swing the foot
+                s = quintic(t - tshift, tswing)
+                s2 = quintic(t - tshift + dt, tswing)       # next step (for velocity)
+                Td = T0.copy()
+                Td[:3, 3] = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * s   # forward ...
+                Td[2, 3] += STEP_LIFT * np.sin(np.pi * s)              # ... in an arc
+                p2 = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * s2
+                p2[2] += STEP_LIFT * np.sin(np.pi * s2)
+                goal['feet'] = {swing: (Td, (p2 - Td[:3, 3]) / dt)}
+                goal['support'] = [stand]            # COM stays over it
+                goal['com_margin'] = COM_MARGIN_1
+                goal['com_xy'], goal['wcom'] = cstand, 1.0
+            else:                                   # 3./4. settle, re-center
+                if not landed:                      # foot is down: plant it
+                    self.set_feet(newfeet)
+                    landed = True
+                s = quintic(t - tshift - tswing, tsettle)
+                goal['com_xy'] = cstand + (cnew - cstand) * s
+                goal['wcom'] = 300.0
+            q = self.step(q, dt, goal, qpar)
+            traj.append(q)
+        self.set_feet(newfeet)                   # the new stance from here on
+        return traj, q
+
+    def arm_shape(self, qbase, h, a):
+        '''Arm joints (both arms) holding the handle at h with the blade along
+           a, both hands on the handle, torso as in qbase (waist free).  Solved
+           once by bounded least squares from qbase's arms.'''
+        K = self.kin
+        idx = [K.index['waist_yaw_joint']] + [K.index[n] for n in
+                                               armjoints('right') + armjoints('left')]
+        lo, hi = self.qmin[idx], self.qmax[idx]
+        x0 = qbase[idx]
+
+        def res(x):
+            q = qbase.copy()
+            q[idx] = x
+            fk = K.fk_all(q)
+            Th, TL = fk.T['sword_handle_link'], fk.T['left_wrist_roll_rubber_hand']
+            ph = Th[:3, :3] @ np.array([0, 0, LEFT_ON_HANDLE]) + Th[:3, 3]
+            pL = TL[:3, :3] @ GRIP['left'] + TL[:3, 3]
+            return np.r_[10 * (ph - pL),                 # left hand on the handle
+                         3 * (TL[:3, 2] - Th[:3, 2]),    # ... along it
+                         3 * (a - Th[:3, 2]),            # blade direction
+                         3 * (h - Th[:3, 3]),            # handle position
+                         0.05 * (x - x0)]                # stay close to the start
+        x = least_squares(res, np.clip(x0, lo + 1e-6, hi - 1e-6), bounds=(lo, hi)).x
+        q = qbase.copy()
+        q[idx] = x
+        return q
+
+    def tool(self, q, cut_s=CUT_S):
+        '''Current handle pose, cut point (cut_s up the blade), COM.'''
         fk = self.kin.fk_all(q)
         Th = fk.T['sword_handle_link']
-        return Th, Th[:3, :3] @ np.array([0, 0, CUT_S]) + Th[:3, 3], fk.com(self.robotlinks)
+        return Th, Th[:3, :3] @ np.array([0, 0, cut_s]) + Th[:3, 3], fk.com(self.robotlinks)
 
 
 ######################################################################
@@ -284,33 +527,60 @@ class WholeBodyIK:
 #   hold -> return.  Returns the goal for the IK at any time.
 ######################################################################
 def quintic(t, T):
+    '''Smooth 0 -> 1 over [0, T], with zero velocity/acceleration at both ends.'''
     s = min(max(t / T, 0.0), 1.0)
     return 10*s**3 - 15*s**4 + 6*s**5
 
 
 class SwingScript:
+    # Phases of one swing and their durations (s).
     PHASES = [('move', 1.5), ('hold', 0.5), ('raise', 1.2), ('pause', 0.3),
               ('strike', 0.6), ('hit', 0.6), ('return', 1.0)]
+    # Extra phases for the horizontal cut (appended after the vertical swing):
+    # wind up (blade level, pointing right), sweep through the torso to the
+    # left, hold the follow-through, and return to ready.
+    HPHASES = [('wind', 1.2), ('hpause', 0.3), ('hcut', 0.7), ('hhold', 0.4),
+               ('hreturn', 1.2)]
 
-    def __init__(self, ik, targets, ready_handle, ready_theta):
+    def __init__(self, ik, targets, ready_handle, ready_theta, horizontal=False,
+                 qready=None):
         self.ik = ik
         self.targets = [np.asarray(t, dtype=float) for t in targets]
         self.F = ik.F
         self.h_ready = ready_handle - self.F      # handle rel. to mid-feet (psi = 0)
         self.th_ready = ready_theta
-        self.period = sum(T for _, T in self.PHASES)
+        self.horizontal = horizontal              # also do a horizontal cut per target
+        self.phases = self.PHASES + (self.HPHASES if horizontal else [])
+        self.period = sum(T for _, T in self.phases)   # one full target cycle (s)
+        if horizontal:
+            # Arm shape for the cut (blade tilted HCUT_ELEV, hands in front),
+            # solved once for the first target straight ahead, torso upright.
+            # During the cut the arms hold this shape; the body turns.
+            from karate.swingplanner import armjoints as _arms
+            K = ik.kin
+            self.qready = qready
+            self.armidx = [K.index[n] for n in _arms('right') + _arms('left')]
+            self.waist = K.index['waist_yaw_joint']
+            tgt = self.targets[0]
+            el = np.radians(HCUT_ELEV)
+            a0 = np.array([np.cos(el), 0.0, np.sin(el)])
+            h0 = np.array([tgt[0], 0.0, tgt[2] + HCUT_DZ]) - HCUT_S * a0
+            self.qcut = ik.arm_shape(qready, h0, a0)
+            self.offsets = {}                      # per swing: path shift onto the target
 
     def phase(self, t):
-        k, tc = divmod(t, self.period)
+        '''(swing number k, phase name, time into the phase, phase duration).'''
+        k, tc = divmod(t, self.period)          # which swing, and time within it
         k = int(k)
-        for name, T in self.PHASES:
+        for name, T in self.phases:
             if tc < T:
                 return k, name, tc, T
             tc -= T
-        return k, 'return', self.PHASES[-1][1], self.PHASES[-1][1]
+        return k, self.phases[-1][0], self.phases[-1][1], self.phases[-1][1]
 
     def _handle(self, which, psi, ptarget=None, theta=None):
-        R = Rotz(psi)
+        '''Handle position for the ready/raised pose, or for the strike.'''
+        R = Rotz(psi)                           # turn the pose toward the target
         if which == 'ready':
             return self.F + R @ self.h_ready
         if which == 'raised':
@@ -321,23 +591,26 @@ class SwingScript:
     def state(self, t):
         '''(target position, handle position, blade angle, heading, phase).'''
         k, name, tc, T = self.phase(t)
-        tgt = self.targets[k % len(self.targets)]
+        tgt = self.targets[k % len(self.targets)]                  # this swing's target
         prev = self.targets[(k - 1) % len(self.targets)] if k > 0 else tgt
-        psi = self.ik.heading(tgt)
-        s = quintic(tc, T)
+        psi = self.ik.heading(tgt)               # face the target
+        s = quintic(tc, T)                       # progress through this phase
         if name == 'move':
+            # Slide the target from the previous spot and turn toward it.
             ptgt = prev + (tgt - prev) * s
             psi = self.ik.heading(prev) + (psi - self.ik.heading(prev)) * s
             return ptgt, self._handle('ready', psi), self.th_ready, psi, name
         if name == 'hold':
             return tgt, self._handle('ready', psi), self.th_ready, psi, name
         if name == 'raise':
+            # Ready -> raised overhead, blade tipping back.
             h = self._handle('ready', psi) + (self._handle('raised', psi) - self._handle('ready', psi)) * s
             return tgt, h, self.th_ready + (THETA_UP - self.th_ready) * s, psi, name
         if name == 'pause':
             return tgt, self._handle('raised', psi), THETA_UP, psi, name
-        hs = self._handle('strike', psi, tgt, THETA_HIT)
+        hs = self._handle('strike', psi, tgt, THETA_HIT)   # handle at the hit
         if name == 'strike':
+            # Raised -> hit, blade swinging forward and down.
             h = self._handle('raised', psi) + (hs - self._handle('raised', psi)) * s
             return tgt, h, THETA_UP + (THETA_HIT - THETA_UP) * s, psi, name
         if name == 'hit':
@@ -346,11 +619,113 @@ class SwingScript:
         h = hs + (self._handle('ready', psi) - hs) * s
         return tgt, h, THETA_HIT + (self.th_ready - THETA_HIT) * s, psi, name
 
+    # ------------------------------------------------------------------
+    # Horizontal cut.  The motion is a feedforward posture: the arms blend
+    # into the cut's arm shape, and the waist turns from HSWEEP right of the
+    # target to HSWEEP left, so a rigid upper body turning at the waist does
+    # the cut.  The desired sword path is that posture's own forward
+    # kinematics (so posture and tasks agree), shifted so the impact lands
+    # on this target's neck.  For the first target the shift is ~0; for the
+    # others it is the extra reach the body must add by leaning, crouching
+    # or turning the hips.
+    def _hposture(self, t):
+        '''Feedforward posture (full joint vector) at time t of a horizontal phase.'''
+        k, name, tc, T = self.phase(t)
+        tgt = self.targets[k % len(self.targets)]
+        psi = self.ik.heading(tgt)                         # turn toward the target
+        s = quintic(tc, T)
+        d0, d1 = -np.radians(HSWEEP), np.radians(HSWEEP)   # right, left of the target
+        wc = self.qcut[self.waist] - self.qready[self.waist]   # waist of the cut shape
+        # Waist angle (relative to ready) and how far the arms are into the cut shape.
+        waist, f = {'wind':    (psi + (wc + HFACE * d0) * s, s),
+                    'hpause':  (psi + wc + HFACE * d0, 1.0),
+                    'hcut':    (psi + wc + HFACE * (d0 + (d1 - d0) * s), 1.0),
+                    'hhold':   (psi + wc + HFACE * d1, 1.0),
+                    'hreturn': (psi + (wc + HFACE * d1) * (1 - s), 1 - s)}[name]
+        q = self.qready.copy()
+        A = self.armidx
+        q[A] = self.qready[A] + (self.qcut[A] - self.qready[A]) * f
+        q[self.waist] = self.qready[self.waist] + waist
+        return q
+
+    def _hrigid(self, t):
+        '''(posture, blade dir, cut point, chest heading) of the feedforward posture.'''
+        q = self._hposture(t)
+        fk = self.ik.kin.fk_all(q)
+        Th, Tt = fk.T['sword_handle_link'], fk.T['torso_link']
+        a = Th[:3, 2]
+        return q, a, Th[:3, 3] + HCUT_S * a, np.arctan2(Tt[1, 0], Tt[0, 0])
+
+    def _hoffset(self, k):
+        '''Shift that puts swing k's impact (middle of the cut) on its aim point.'''
+        if k not in self.offsets:
+            t0 = k * self.period                           # start of swing k ...
+            for name, T in self.phases:
+                if name == 'hcut':
+                    break
+                t0 += T
+            t_imp = t0 + dict(self.phases)['hcut'] / 2     # ... middle of its cut
+            tgt = self.targets[k % len(self.targets)]
+            aim = tgt + np.array([0, 0, HCUT_DZ])
+            self.offsets[k] = aim - self._hrigid(t_imp)[2]
+        return self.offsets[k]
+
+    def _hgoal(self, t, dt):
+        '''IK goal during the horizontal phases.'''
+        k, name, tc, T = self.phase(t)
+        tgt = self.targets[k % len(self.targets)]
+        t2 = t + dt if self.phase(t + dt)[1] in dict(self.HPHASES) else t
+        q, a, c, face = self._hrigid(t)
+        q2, a2, c2, _ = self._hrigid(t2)
+        s, s2 = quintic(tc, T), quintic(tc + (t2 - t), T)
+        # Fade the target shift in while winding up, out while returning.
+        f = {'wind': (s, s2), 'hreturn': (1 - s, 1 - s2)}.get(name, (1.0, 1.0))
+        off = self._hoffset(k)
+        cut, cut2 = c + f[0] * off, c2 + f[1] * off
+        # Strict from the wound-up pause through the follow-through.
+        w = W_CUT['strike'] if name in ('hpause', 'hcut', 'hhold') else W_CUT['other']
+        return tgt, name, {
+            'cut': cut, 'cutdot': (cut2 - cut) / dt, 'cut_s': HCUT_S,
+            'a': a, 'adot': (a2 - a) / dt,
+            'n': np.array([0, 0, 1.0]),                    # sweep axis: vertical
+            'psi': self.ik.heading(tgt), 'face': face, 'wcut': w,
+            # Stiffening ramps in while winding up and stays on through the
+            # return; it ramps out over the next target's 'move' (see goal()),
+            # so nothing switches abruptly.
+            'arm_mu': 1 + (HARM_MU - 1) * (s if name == 'wind' else 1.0),
+            'mu_scale': {g: 1 + (v - 1) * (s if name == 'wind' else 1.0)
+                         for g, v in HMU_SCALE.items()},
+            'qnom': q, 'qnomdot': (q2 - q) / dt}
+
+    def aim(self, t):
+        '''(aim point, cut point distance) of the current phase: the head for
+           the vertical swing, the neck for the horizontal cut.'''
+        k, name, _, _ = self.phase(t)
+        tgt = self.targets[k % len(self.targets)]
+        if name in dict(self.HPHASES):
+            return tgt + np.array([0, 0, HCUT_DZ]), HCUT_S
+        return tgt, CUT_S
+
     def goal(self, t, dt):
+        '''Target position, phase name and the IK goal dict at time t.'''
+        name = self.phase(t)[1]
+        if name in dict(self.HPHASES):
+            return self._hgoal(t, dt)
         tgt, h, th, psi, name = self.state(t)
-        _, h2, th2, psi2, _ = self.state(t + dt)
+        # A moment later (for velocities); if that is already the horizontal
+        # cut, hold still for this one step.
+        t2 = t + dt if self.phase(t + dt)[1] not in dict(self.HPHASES) else t
+        _, h2, th2, psi2, _ = self.state(t2)
         a, a2 = blade_dir(th, psi), blade_dir(th2, psi2)
-        cut, cut2 = h + CUT_S * a, h2 + CUT_S * a2
+        cut, cut2 = h + CUT_S * a, h2 + CUT_S * a2       # cut point now and next
         w = W_CUT['strike'] if name in ('strike', 'hit') else W_CUT['other']
-        return tgt, name, {'cut': cut, 'cutdot': (cut2 - cut) / dt,
-                           'a': a, 'adot': (a2 - a) / dt, 'psi': psi, 'wcut': w}
+        g = {'cut': cut, 'cutdot': (cut2 - cut) / dt,
+             'a': a, 'adot': (a2 - a) / dt, 'psi': psi, 'wcut': w}
+        if self.horizontal and name == 'move' and self.phase(t)[0] > 0:
+            # Right after a horizontal cut: let its stiffening fade out over
+            # the move to the next target, so arms and body re-settle together.
+            _, _, tc, T = self.phase(t)
+            r = 1 - quintic(tc, T)
+            g['arm_mu'] = 1 + (HARM_MU - 1) * r
+            g['mu_scale'] = {gg: 1 + (v - 1) * r for gg, v in HMU_SCALE.items()}
+        return tgt, name, g

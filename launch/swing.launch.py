@@ -10,10 +10,10 @@ This starts
 
 import os
 
-from ament_index_python.packages import get_package_share_directory as pkgdir
+from ament_index_python.packages import get_package_share_directory as pkgdir   # find installed files
 
 from launch                            import LaunchDescription
-from launch.actions                    import Shutdown
+from launch.actions                    import Shutdown                # stop everything on exit
 from launch_ros.actions                import Node
 
 
@@ -26,6 +26,7 @@ def generate_launch_description():
     with open(urdf, 'r') as file:
         robot_description = file.read()
 
+    # Turns /joint_states + the URDF into TF frames for every link.
     node_robot_state_publisher = Node(
         name       = 'robot_state_publisher',
         package    = 'robot_state_publisher',
@@ -33,6 +34,7 @@ def generate_launch_description():
         output     = 'screen',
         parameters = [{'robot_description': robot_description}])
 
+    # The viewer.  Closing its window shuts down the whole launch.
     node_rviz = Node(
         name       = 'rviz',
         package    = 'rviz2',
@@ -41,6 +43,7 @@ def generate_launch_description():
         arguments  = ['-d', rvizcfg],
         on_exit    = Shutdown())
 
+    # Our node: arms-only swing from a pre-solved table, publishes /joint_states.
     node_swing = Node(
         name       = 'swing',
         package    = 'karate',

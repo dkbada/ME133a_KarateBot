@@ -7,6 +7,10 @@
                 (robot joints, the 6 virtual floating-base joints, and the
                  target's 3 slider joints, so RVIZ shows the target moving)
 
+   Parameter:   stance   'parallel' (default), 'left' or 'right' foot forward
+                         In every stance, each target gets a vertical strike
+                         and then a horizontal cut (right to left).
+
    The target (straw dummy head) cycles through TARGETS.  For each one the
    robot turns to face it, raises the sword, strikes so the blade's cut
    point lands on the head, and returns to ready.  All joints (base, legs,
@@ -15,18 +19,17 @@
    turns only when the arms alone cannot reach.
 '''
 
-import os
-import time
-import rclpy
+import os                           # build file paths
+import time                         # wall clock (time.monotonic)
+import rclpy                        # ROS 2 Python client library
 import numpy as np
 
-from ament_index_python.packages import get_package_share_directory as pkgdir
+from ament_index_python.packages import get_package_share_directory as pkgdir   # find installed files
 from rclpy.executors             import ExternalShutdownException
 from rclpy.node                  import Node
 from sensor_msgs.msg             import JointState
 
-from karate.wholebody            import (WholeBodyIK, SwingScript, LEGS, quintic,
-                                         CUT_S)
+from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, STANCES
 
 
 # Target head positions (x fwd, y left, z up) in meters, and what each shows.
@@ -37,61 +40,99 @@ TARGETS = [
     (0.78,  0.35, 1.25),    # 4 left: turn the torso
     (1.00, -0.30, 1.10),    # 5 right, far and low: everything together
     (0.65,  0.00, 1.55),    # 6 close and high: lean back, straighten up
-    (1.40,  0.00, 1.20),    # 7 out of reach: best effort, stay balanced
+    # Further out: a staggered stance (step forward) helps here.
+    (1.20,  0.00, 1.20),    # 7 far ahead: deep lean
+    (1.20,  0.30, 1.15),    # 8 far left: lean + turn (left-forward stance wins)
+    (1.20, -0.30, 1.15),    # 9 far right: lean + turn (right-forward wins)
+    (1.30,  0.00, 1.00),    # 10 far and low: lean + crouch
+    (1.40,  0.00, 1.20),    # 11 very far: partial reach, stay balanced
+    (1.55,  0.00, 1.20),    # 12 out of reach: best effort, stay balanced
 ]
-STARTUP = 3.0               # seconds to blend from the zero pose to ready
 
 
 class BodySwingNode(Node):
     def __init__(self):
-        super().__init__('body_swing')
+        super().__init__('body_swing')          # ROS node name
 
+        # Read the installed URDF and build the whole-body IK from it.
         urdf = os.path.join(pkgdir('karate'), 'urdf', 'g1_23dof_sword.urdf')
         with open(urdf, 'r') as f:
             self.ik = WholeBodyIK(f.read())
         K = self.ik.kin
 
-        self.get_logger().info('Solving the ready stance...')
-        self.qready = self.ik.ready_pose(TARGETS[0])
+        # Stance: 'parallel' (feet side by side), 'left' or 'right' (that
+        # foot steps forward at startup).  ros2 launch ... stance:=left
+        stance = self.declare_parameter('stance', 'parallel').value
+        if stance not in STANCES:
+            self.get_logger().error(f"stance '{stance}' unknown, use one of {STANCES}")
+            raise SystemExit(1)                 # refuse to start with a bad stance
+
+        # Plan the whole startup motion now (takes a few seconds), then play
+        # it back: zero pose -> ready crouch -> (step into the stance).
+        self.get_logger().info(f"Planning the startup into the '{stance}' stance...")
+        self.startup, self.qready = self.ik.stance_startup(stance, TARGETS[0])
+        self.tstart = len(self.startup) * 0.01          # startup duration (s)
+        # The swing script works relative to the ready pose's handle and blade angle.
         Th, _, _ = self.ik.tool(self.qready)
-        theta = np.degrees(np.arctan2(Th[0, 2], Th[2, 2]))
-        self.script = SwingScript(self.ik, TARGETS, Th[:3, 3], theta)
+        theta = np.degrees(np.arctan2(Th[0, 2], Th[2, 2]))   # blade angle from vertical
+        # Add the horizontal cut after each vertical strike (all stances;
+        # solves its arm shape once, from this stance's ready pose).
+        horizontal = True
+        self.script = SwingScript(self.ik, TARGETS, Th[:3, 3], theta,
+                                  horizontal=horizontal, qready=self.qready)
+        cuts = 'vertical + horizontal' if horizontal else 'vertical'
         self.get_logger().info(
-            f'Ready. {len(TARGETS)} targets, {self.script.period:.1f} s per swing.')
+            f'Ready. {len(TARGETS)} targets, {cuts}, {self.script.period:.1f} s per target.')
 
-        self.q0 = self.ik.target_q(np.zeros(K.N), TARGETS[0])
-        self.q = self.q0.copy()
-        self.reported = -1
+        self.q = self.startup[0].copy()         # current joint vector (all joints)
+        self.reported = -1                      # last swing whose hit was logged
+        self.hreported = -1                     # ... and whose horizontal cut was
+        self.hclosest = np.inf                  # closest cut point to the neck so far
 
+        # Publisher and a 100 Hz timer that calls update().
         self.pub = self.create_publisher(JointState, '/joint_states', 10)
         self.dt = 0.01
         self.t0 = None              # wall-clock start (set on the first tick)
-        self.t = 0.0
+        self.t = 0.0                # seconds since start
         self.timer = self.create_timer(self.dt, self.update)
 
     def update(self):
+        '''Called at 100 Hz: advance the motion one step and publish it.'''
         if not self.context.ok():
-            return
+            return                              # ROS is shutting down
         # Follow the wall clock (so timer jitter does not slow the motion),
         # integrating the IK over the actual elapsed time (capped).
         now = time.monotonic()
         if self.t0 is None:
             self.t0 = now
         tnew = now - self.t0
-        dt = min(max(tnew - self.t, 1e-3), 0.03)
+        dt = min(max(tnew - self.t, 1e-3), 0.03)    # real step, kept in 1-30 ms
         self.t = tnew
-        if self.t < STARTUP:
-            # Joint-space blend from the zero pose into the ready stance.
-            self.q = self.q0 + (self.qready - self.q0) * quintic(self.t, STARTUP)
+        if self.t < self.tstart:
+            # Play back the planned startup (crouch, then step if staggered).
+            self.q = self.startup[min(int(self.t / 0.01), len(self.startup) - 1)]
         else:
-            ts = self.t - STARTUP
-            tgt, name, goal = self.script.goal(ts, dt)
-            self.q = self.ik.target_q(self.q, tgt)
-            self.q = self.ik.step(self.q, dt, goal, self.qready)
+            ts = self.t - self.tstart                     # time into the swings
+            tgt, name, goal = self.script.goal(ts, dt)    # what the sword should do now
+            self.q = self.ik.target_q(self.q, tgt)        # move the dummy
+            self.q = self.ik.step(self.q, dt, goal, self.qready)   # one whole-body IK step
             k, phase, tc, T = self.script.phase(ts)
             if phase == 'hit' and tc >= T - 0.05 and k != self.reported:
-                self.report(k, tgt)
+                self.report(k, tgt)                       # log the result once per swing
+            if phase == 'hcut':
+                # Horizontal cut: track how close the cut point gets to the neck.
+                aim, cut_s = self.script.aim(ts)
+                _, pc, _ = self.ik.tool(self.q, cut_s)
+                self.hclosest = min(self.hclosest, np.linalg.norm(pc - aim))
+            if phase == 'hhold' and k != self.hreported:
+                self.hreported = k
+                self.get_logger().info(
+                    f'target {k % len(TARGETS) + 1} horizontal cut: closest '
+                    f'{self.hclosest*100:.1f} cm from the neck | waist '
+                    f'{np.degrees(self.q[self.ik.kin.index["waist_yaw_joint"]]):+.0f} deg')
+                self.hclosest = np.inf
 
+        # Publish every joint (robot, floating base, target) for RVIZ.
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.name = self.ik.kin.jointnames
@@ -100,11 +141,12 @@ class BodySwingNode(Node):
             self.pub.publish(msg)
 
     def report(self, k, tgt):
+        '''Log how close the strike came and how much the body was used.'''
         self.reported = k
         K, q = self.ik.kin, self.q
-        Th, pc, c = self.ik.tool(q)
+        Th, pc, c = self.ik.tool(q)             # handle pose, cut point, COM
         legs = [K.index[n] for n in LEGS]
-        dleg = np.degrees(np.abs(q[legs] - self.qready[legs]).max())
+        dleg = np.degrees(np.abs(q[legs] - self.qready[legs]).max())   # biggest leg change
         self.get_logger().info(
             f'target {k % len(TARGETS) + 1} at {tuple(np.round(tgt, 2))}: '
             f'miss {np.linalg.norm(pc - tgt)*100:.1f} cm | '
@@ -114,10 +156,10 @@ class BodySwingNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = BodySwingNode()
+    rclpy.init(args=args)                   # start ROS
+    node = BodySwingNode()                  # plan and start the timer
     try:
-        rclpy.spin(node)
+        rclpy.spin(node)                    # run until Ctrl-C / shutdown
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     node.destroy_node()
