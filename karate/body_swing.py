@@ -9,6 +9,12 @@
 
    Parameters:  model    '23' (default) or '29' (G1 with 3-joint wrists and
                          a waist that also bends)
+                ablate   secondary tasks to switch off, comma-separated, to show
+                         what each is for (see ABLATIONS in wholebody.py):
+                         swing, plane, edge, face, comc, elbowdown, elbowout,
+                         wrist, keepout.  Default: none.
+                targets  which targets to cycle through, comma-separated
+                         numbers 1-12 (e.g. '1,3,5').  Default: all.
    The feet stay planted side by side.  Each target gets a vertical strike
    and then a horizontal cut (right to left).
 
@@ -31,7 +37,7 @@ from rclpy.node                  import Node
 from rcl_interfaces.msg          import ParameterDescriptor
 from sensor_msgs.msg             import JointState
 
-from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, MODELS
+from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, MODELS, apply_ablation
 
 #TIP TF NODE VISUALIZATION IMPORTS ########################################################################################################################
 from geometry_msgs.msg import TransformStamped
@@ -81,6 +87,30 @@ class BodySwingNode(Node):
             self.get_logger().error(f"model '{model}' unknown, use one of {tuple(MODELS)}")
             raise SystemExit(1)
 
+        # Ablation: switch off some secondary tasks (ros2 launch ... ablate:=edge).
+        ablate = str(self.declare_parameter(
+            'ablate', '', ParameterDescriptor(dynamic_typing=True)).value)
+        ablate = [a.strip() for a in ablate.split(',') if a.strip()]
+        try:
+            apply_ablation(ablate)
+        except ValueError as err:
+            self.get_logger().error(str(err))
+            raise SystemExit(1)
+        if ablate:
+            self.get_logger().warn('=' * 60)
+            self.get_logger().warn(f'ABLATION: switched off {", ".join(ablate)}')
+            self.get_logger().warn('=' * 60)
+
+        # Which targets to cycle through (numbers 1-12; default: all).
+        sel = str(self.declare_parameter(
+            'targets', '', ParameterDescriptor(dynamic_typing=True)).value)
+        self.ids = [int(x) for x in sel.replace(' ', '').split(',') if x] or \
+            list(range(1, len(TARGETS) + 1))
+        if not all(1 <= i <= len(TARGETS) for i in self.ids):
+            self.get_logger().error(f'targets must be numbers 1-{len(TARGETS)}')
+            raise SystemExit(1)
+        self.targets = [TARGETS[i - 1] for i in self.ids]
+
         # Read the installed URDF and build the whole-body IK from it.
         urdf = os.path.join(pkgdir('karate'), 'urdf', MODELS[model]['urdf'])
         with open(urdf, 'r') as f:
@@ -90,7 +120,7 @@ class BodySwingNode(Node):
         # Plan the startup motion now (takes a few seconds), then play it
         # back: zero pose -> ready crouch (feet side by side).
         self.get_logger().info(f"G1 {model} DOF: planning the startup...")
-        self.startup, self.qready = self.ik.startup(TARGETS[0])
+        self.startup, self.qready = self.ik.startup(self.targets[0])
         self.tstart = len(self.startup) * 0.01          # startup duration (s)
         # The swing script works relative to the ready pose's handle and blade angle.
         Th, _, _ = self.ik.tool(self.qready)
@@ -98,11 +128,11 @@ class BodySwingNode(Node):
         # Add the horizontal cut after each vertical strike (solves its arm
         # shape once, from the ready pose).
         horizontal = True
-        self.script = SwingScript(self.ik, TARGETS, Th[:3, 3], theta,
+        self.script = SwingScript(self.ik, self.targets, Th[:3, 3], theta,
                                   horizontal=horizontal, qready=self.qready)
         cuts = 'vertical + horizontal' if horizontal else 'vertical'
         self.get_logger().info(
-            f'Ready. {len(TARGETS)} targets, {cuts}, {self.script.period:.1f} s per target.')
+            f'Ready. Targets {self.ids}, {cuts}, {self.script.period:.1f} s per target.')
 
         self.q = self.startup[0].copy()         # current joint vector (all joints)
         self.reported = -1                      # last swing whose hit was logged
@@ -143,7 +173,7 @@ class BodySwingNode(Node):
                     self.reported = self.hreported = k
                     d = np.hypot(*(np.asarray(tgt[:2]) - self.script.F[:2]))
                     self.get_logger().info(
-                        f'target {k % len(TARGETS) + 1} at {tuple(np.round(tgt, 2))}: '
+                        f'target {self.ids[k % len(self.ids)]} at {tuple(np.round(tgt, 2))}: '
                         f'too close ({d:.2f} m < {CUT_MIN_DIST:.2f} m), cut skipped')
             elif phase == 'hit' and tc >= T - 0.05 and k != self.reported:
                 self.report(k, tgt)                       # log the result once per swing
@@ -155,7 +185,7 @@ class BodySwingNode(Node):
             if phase == 'hhold' and k != self.hreported:
                 self.hreported = k
                 self.get_logger().info(
-                    f'target {k % len(TARGETS) + 1} horizontal cut: closest '
+                    f'target {self.ids[k % len(self.ids)]} horizontal cut: closest '
                     f'{self.hclosest*100:.1f} cm from the neck | waist '
                     f'{np.degrees(self.q[self.ik.kin.index["waist_yaw_joint"]]):+.0f} deg')
                 self.hclosest = np.inf
@@ -176,7 +206,7 @@ class BodySwingNode(Node):
         legs = [K.index[n] for n in LEGS]
         dleg = np.degrees(np.abs(q[legs] - self.qready[legs]).max())   # biggest leg change
         self.get_logger().info(
-            f'target {k % len(TARGETS) + 1} at {tuple(np.round(tgt, 2))}: '
+            f'target {self.ids[k % len(self.ids)]} at {tuple(np.round(tgt, 2))}: '
             f'miss {np.linalg.norm(pc - tgt)*100:.1f} cm | '
             f'lean {np.degrees(q[K.index["base_pitch_joint"]]):+.0f} deg, '
             f'waist {np.degrees(q[K.index["waist_yaw_joint"]]):+.0f} deg, '

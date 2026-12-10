@@ -31,6 +31,8 @@
      blade stays in the swing plane          (  50)      1
      blade swing angle (preferred)           (   5)      1
      blade edge leads the cut                (   2)      1
+     sword stays in front of the torso plane (3000)      1 per point behind it
+              (pommel and blade root; deadband)
 '''
 
 import numpy as np
@@ -55,7 +57,8 @@ CUT_EMAX = 0.05       # cap the cut point error used for feedback (m)
 W_CUT    = {'strike': 100.0, 'other': 20.0}   # cut point task, by phase
 W_PLANE  = 50.0       # blade stays in the vertical swing plane
 W_SWING  = 5.0        # preferred blade angle within the plane (soft)
-W_EDGE   = 2.0        # blade edge (not the flat) leads the cut (soft)
+W_EDGE   = 2.0        # blade edge (not the flat) leads the cut (soft); also
+                      # keeps the body upright (without it the robot leans 40-70 deg)
 
 #TASK 8: ELBOWS DOWN PREFERENCE
 W_ELBOW_DOWN = 80.0  # Determines how strongly the solver prioritizes the elbow down correction   
@@ -147,19 +150,23 @@ FOOT_CORNERS = np.array([[-0.05, 0.025, -0.03], [-0.05, -0.025, -0.03],
 
 STARTUP   = 3.0     # joint blend from the zero pose into the ready crouch (s)
 
-# Self-collision avoidance (a weighted SECONDARY task).  Body parts and the
-# sword are spheres/capsules (segment + radius), each fixed to one link.  For
-# every pair in COLL_PAIRS a barrier switches on smoothly once the two come
-# within COLL_BUF of COLL_SAFE clearance, and pushes them apart along the
-# line between their closest points.
-W_COLL    = 3000.0
-COLL_SAFE = 0.01      # clearance to keep (m)
-COLL_BUF  = 0.04      # barrier starts this much before that (m)
-COLL_PAIRS = [('blade', 'head'), ('blade', 'torso'), ('blade', 'pelvis'),
-              ('pommel', 'head'), ('pommel', 'torso'), ('pommel', 'pelvis'),
-              ('pommel', 'left_thigh'), ('pommel', 'right_thigh'),
-              ('left_forearm', 'head'), ('right_forearm', 'head'),
-              ('left_forearm', 'torso'), ('right_forearm', 'torso')]
+# Keep-out plane (a weighted SECONDARY task).  The whole body (head, torso,
+# pelvis, thighs) sits behind a vertical plane KEEPOUT_DIST in front of the
+# torso centerline, facing the way the chest faces.  If the parts of the
+# sword that can reach the body (the pommel and the blade root) stay in front
+# of that plane, the sword cannot pass through the robot.  One inequality row
+# per point, active only when the point crosses the plane (like the COM-edge
+# and elbow-out rows).
+W_KEEPOUT    = 3000.0
+KEEPOUT_DIST = 0.12   # plane distance in front of the torso centerline (m)
+KEEPOUT_TILT = True   # True: the plane leans with the torso (its forward axis),
+                      # so a forward lean cannot push the chest through it;
+                      # False: the plane stays vertical
+KEEPOUT_EMAX = 0.03   # cap on the error fed back: a point far behind the plane
+                      # is pulled out over several steps, not in one jump
+# (name, link, point in the link frame, radius kept in front of the plane)
+KEEPOUT_POINTS = [('pommel',     'sword_handle_link', [0, 0, -0.12], 0.035),
+                  ('blade root', 'sword_blade_link',  [0, 0,  0.00], 0.030)]
 
 # Robot models.  Everything model-specific lives here; WholeBodyIK detects
 # the model from the URDF (the 29-DOF one has wrist pitch/yaw joints).
@@ -194,6 +201,30 @@ MODELS = {
 }
 
 # Joint name groups (as in the URDF).
+# Ablation: the secondary tasks that can be switched off (weight set to 0),
+# to show what each one is for.  Used by the 'ablate' node parameter.
+ABLATIONS = {
+    'swing':     ['W_SWING'],                      # preferred blade angle
+    'plane':     ['W_PLANE'],                      # blade stays in the swing plane
+    'edge':      ['W_EDGE'],                       # edge leads (keeps the body upright)
+    'face':      ['W_FACE'],                       # chest faces the target
+    'comc':      ['W_COM_C'],                      # COM pulled to the middle of the feet
+    'elbowdown': ['W_ELBOW_DOWN'],                 # elbows below the shoulder-hand line
+    'elbowout':  ['W_ELBOW_OUT'],                  # elbows away from the torso
+    'wrist':     ['W_WRIST_PITCH', 'W_WRIST_YAW'], # straight wrists (29 DOF)
+    'keepout':   ['W_KEEPOUT'],                    # sword in front of the torso plane
+}
+
+
+def apply_ablation(names):
+    '''Switch off the named secondary tasks (see ABLATIONS) for this process.'''
+    for name in names:
+        if name not in ABLATIONS:
+            raise ValueError(f"unknown task '{name}', use one of {tuple(ABLATIONS)}")
+        for weight in ABLATIONS[name]:
+            globals()[weight] = 0.0
+
+
 ROBOT_BASE = ['base_x_joint', 'base_y_joint', 'base_z_joint',
               'base_yaw_joint', 'base_pitch_joint', 'base_roll_joint']
 LEGS = [f'{s}_{j}_joint' for s in ('left', 'right')
@@ -225,30 +256,6 @@ def blade_dir(theta_deg, psi):
     # Start pointing up (z), tilt forward about y by theta, then turn the
     # whole swing plane about the vertical by the heading psi.
     return Rotz(psi) @ Roty(np.radians(theta_deg)) @ np.array([0, 0, 1.0])
-
-
-def closest_points(p1, q1, p2, q2):
-    '''Closest points between segments p1-q1 and p2-q2 (either may be a point).'''
-    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
-    a, e, f = d1 @ d1, d2 @ d2, d2 @ r
-    if a < 1e-12 and e < 1e-12:
-        return p1, p2
-    if a < 1e-12:
-        s, t = 0.0, np.clip(f / e, 0.0, 1.0)
-    else:
-        c = d1 @ r
-        if e < 1e-12:
-            s, t = np.clip(-c / a, 0.0, 1.0), 0.0
-        else:
-            b = d1 @ d2
-            den = a * e - b * b
-            s = np.clip((b * f - c * e) / den, 0.0, 1.0) if den > 1e-12 else 0.0
-            t = (b * s + f) / e
-            if t < 0.0:
-                s, t = np.clip(-c / a, 0.0, 1.0), 0.0
-            elif t > 1.0:
-                s, t = np.clip((b - c) / a, 0.0, 1.0), 1.0
-    return p1 + d1 * s, p2 + d2 * t
 
 
 def group_of(name):
@@ -293,31 +300,6 @@ class WholeBodyIK:
         # Feet start where they are in the standing (all-zero) pose.
         fk = K.fk_all(np.zeros(K.N))
         self.set_feet({f: fk.T[f].copy() for f in FEET})
-
-        # Self-collision shapes: name -> (link, end 0, end 1, radius), with the
-        # ends in the link frame (a sphere has both ends equal).  Head, torso
-        # and pelvis sizes measured from their meshes; the limbs run along the
-        # joint offsets in the URDF; the sword from its URDF geometry.
-        def joint_xyz(name):                 # a joint's origin in its parent link
-            return K.joints_by_name(name)[4][:3, 3]
-        shapes = {
-            'head':   ('head_link', [0.004, 0, 0.43], [0.004, 0, 0.43], 0.10),
-            'torso':  ('torso_link', [0.01, 0, 0.04], [0.01, 0, 0.24], 0.09),
-            'pelvis': ('pelvis', [0, 0, -0.07], [0, 0, -0.07], 0.09),
-            # blade: from just above the guard to the tip
-            'blade':  ('sword_blade_link', [0, 0, 0.05], [0, 0, 0.82], 0.03),
-            # pommel: the end of the handle, 12 cm behind the handle center
-            'pommel': ('sword_handle_link', [0, 0, -0.12], [0, 0, -0.12], 0.035)}
-        wrist = {'23': 'wrist_roll_joint', '29': 'wrist_roll_joint'}[self.model]
-        for side in ('left', 'right'):
-            # thigh: hip yaw link, from its origin to the knee joint
-            shapes[f'{side}_thigh'] = (f'{side}_hip_yaw_link', [0, 0, 0],
-                                       joint_xyz(f'{side}_knee_joint'), 0.06)
-            # forearm: elbow link, from the elbow to the wrist joint
-            shapes[f'{side}_forearm'] = (f'{side}_elbow_link', [0, 0, 0],
-                                         joint_xyz(f'{side}_{wrist}'), 0.04)
-        self.shapes = {k: (l, np.array(a, float), np.array(b, float), r)
-                       for k, (l, a, b, r) in shapes.items()}
 
     def arms(self, side):
         '''Arm joint names for one side (shoulder, elbow, this model's wrists).'''
@@ -618,26 +600,35 @@ class WholeBodyIK:
                             wristWeight)
 
         ##############################################################
-        # 11. NO SELF-COLLISION: smooth barrier per close pair (sword,
-        #     pommel and forearms against head, torso, pelvis, thighs).
+        # 11. KEEP-OUT PLANE IN FRONT OF THE TORSO
         ##############################################################
-        seg = {}                                   # each shape in the world, once
-        for name, (l, a0, a1, r) in self.shapes.items():
-            T = fk.T[l]
-            seg[name] = (l, T[:3, :3] @ a0 + T[:3, 3], T[:3, :3] @ a1 + T[:3, 3], r)
-        for na, nb in COLL_PAIRS:
-            la, a0, a1, ra = seg[na]
-            lb, b0, b1, rb = seg[nb]
-            pa, pb = closest_points(a0, a1, b0, b1)
-            dv = pa - pb
-            dist = np.linalg.norm(dv)
-            gap = dist - ra - rb                    # surface clearance
-            if gap < COLL_SAFE + COLL_BUF and dist > 1e-6:
-                n = dv / dist                       # pushes a away from b
-                act = min((COLL_SAFE + COLL_BUF - gap) / COLL_BUF, 2.0)   # 0..2, smooth
-                Ja, _ = fk.jac(la, pa)
-                Jb, _ = fk.jac(lb, pb)
-                add(n @ (Ja - Jb), COLL_SAFE + COLL_BUF - gap, W_COLL * act**2)
+
+        # The plane: vertical, KEEPOUT_DIST in front of the torso centerline,
+        # facing the chest's horizontal forward direction.
+        forwardDirection = fk.T['torso_link'][:3, 0].copy()
+        if not KEEPOUT_TILT:
+            forwardDirection[2] = 0.0           # keep the plane vertical
+        forwardDirection /= np.linalg.norm(forwardDirection)
+
+        for name, link, offset, radius in KEEPOUT_POINTS:
+
+            # Where this sword point is.
+            positionPoint = fk.point(link, np.array(offset, dtype=float))
+
+            # Its distance in front of the torso centerline.
+            pointDistance = forwardDirection @ (positionPoint - positionTorso)
+
+            # Positive when the point (plus its radius) is behind the plane.
+            keepoutError = KEEPOUT_DIST + radius - pointDistance
+
+            # Push it forward only when it crosses the plane (capped, so a
+            # deep crossing does not demand a huge velocity in one step).
+            if keepoutError > 0:
+                jacobianPoint, _ = fk.jac(link, positionPoint)
+                jacobianTorso, _ = fk.jac(torso, positionPoint)
+                add(forwardDirection @ (jacobianPoint - jacobianTorso),
+                    min(keepoutError, KEEPOUT_EMAX),
+                    W_KEEPOUT)
 
         rows.append(np.sqrt(SECONDARY_DAMP) * np.eye(len(A)))   # prefer slower
         rhs.append(np.zeros(len(A)))
