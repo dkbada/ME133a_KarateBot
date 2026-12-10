@@ -32,7 +32,7 @@
      blade swing angle (preferred)           (   5)      1
      blade edge leads the cut                (   2)      1
      sword stays in front of the torso plane (3000)      1 per point behind it
-              (pommel and blade root; deadband)
+              (pommel, blade root, both wrists; deadband)
 '''
 
 import numpy as np
@@ -153,8 +153,9 @@ STARTUP   = 3.0     # joint blend from the zero pose into the ready crouch (s)
 # Keep-out plane (a weighted SECONDARY task).  The whole body (head, torso,
 # pelvis, thighs) sits behind a vertical plane KEEPOUT_DIST in front of the
 # torso centerline, facing the way the chest faces.  If the parts of the
-# sword that can reach the body (the pommel and the blade root) stay in front
-# of that plane, the sword cannot pass through the robot.  One inequality row
+# sword that can reach the body (the pommel and the blade root) and the
+# forearms' wrist ends stay in front of that plane, neither the sword nor the
+# forearms can pass through the robot.  One inequality row
 # per point, active only when the point crosses the plane (like the COM-edge
 # and elbow-out rows).
 W_KEEPOUT    = 3000.0
@@ -165,8 +166,14 @@ KEEPOUT_TILT = True   # True: the plane leans with the torso (its forward axis),
 KEEPOUT_EMAX = 0.03   # cap on the error fed back: a point far behind the plane
                       # is pulled out over several steps, not in one jump
 # (name, link, point in the link frame, radius kept in front of the plane)
-KEEPOUT_POINTS = [('pommel',     'sword_handle_link', [0, 0, -0.12], 0.035),
-                  ('blade root', 'sword_blade_link',  [0, 0,  0.00], 0.030)]
+# The wrist end of each forearm is included too: the forearms run from the
+# elbows (held out to the sides) to the hands in front, and without these
+# points they cut across the front corners of the chest.  (The wrist joint's
+# position on the elbow link, the same in both models.)
+KEEPOUT_POINTS = [('pommel',      'sword_handle_link', [0, 0, -0.12], 0.035),
+                  ('blade root',  'sword_blade_link',  [0, 0,  0.00], 0.030),
+                  ('left wrist',  'left_elbow_link',   [0.100,  0.0019, -0.010], 0.040),
+                  ('right wrist', 'right_elbow_link',  [0.100, -0.0019, -0.010], 0.040)]
 
 # Robot models.  Everything model-specific lives here; WholeBodyIK detects
 # the model from the URDF (the 29-DOF one has wrist pitch/yaw joints).
