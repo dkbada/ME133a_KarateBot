@@ -76,6 +76,21 @@ W_WRIST_YAW = 3.0
 WRIST_YAW_MARGIN = np.radians(15.0)
 
 LAM = 35.0          # task error feedback gain (1/s)
+
+# Two-level solve: feet + grip are the strict PRIMARY task (their W_FEET /
+# W_GRIP weights are no longer used); everything else is a weighted
+# SECONDARY task solved in the primary's null space.
+PRIMARY_RANK_TOL = 1e-4   # singular values below this x largest count as zero
+PRIMARY_DAMP     = 0.05   # damping of the primary pseudo-inverse near singularities
+# Joint speed limits: without them, an arm near a singular pose (e.g. almost
+# straight) can be asked to spin at 50+ rad/s, and one 10 ms step then breaks
+# the linearization (and the grip).  Enforced by scaling the whole motion.
+VMAX_REVOLUTE  = 25.0     # rad/s (the URDF allows 37 for the arms)
+# Damping of the SECONDARY solve: a small "prefer slower" term on every joint,
+# so a near-singular direction cannot demand a huge velocity (which the speed
+# cap would then turn into the whole robot freezing).
+SECONDARY_DAMP = 0.05
+VMAX_PRISMATIC = 1.5      # m/s (the virtual floating base)
 KP  = 2.0           # posture pull toward the ready stance (1/s)
 
 # Motion cost per joint group (bigger = more reluctant to move).
@@ -165,7 +180,7 @@ MODELS = {
            # The wrists free the blade angle: the vertical strike can finish
            # flatter (80 deg from vertical) and the horizontal cut can hold the
            # blade nearly level (10 deg).  Chosen from simulation sweeps.
-           'theta_hit': 80.0, 'hcut_elev': 10.0, 'hcut_dz': HCUT_DZ},
+           'theta_hit': 60.0, 'hcut_elev': 10.0, 'hcut_dz': HCUT_DZ},
 }
 
 # Joint name groups (as in the URDF).
@@ -310,15 +325,22 @@ class WholeBodyIK:
         '''
         K, A = self.kin, self.active
         fk = K.fk_all(q)                        # all link poses for this q (once)
-        rows, rhs, wts = [], [], []             # stacked Jacobian rows / right-hand sides
+        rows, rhs, wts = [], [], []             # SECONDARY: weighted rows / right-hand sides
+        prows, prhs = [], []                    # PRIMARY: strict rows (feet + grip)
 
-        def add(J, e, w, ff=None):
-            # Add one task: rows sqrt(w)*J (active columns only) and the
-            # desired value sqrt(w)*(feedforward velocity + LAM * error).
+        def add(J, e, w, ff=None, primary=False):
+            # Add one task: its rows J (active columns only) and the desired
+            # task velocity  feedforward + LAM * error.
+            #   primary=True : a strict task (no weight), solved exactly first.
+            #   otherwise    : a weighted secondary task, rows scaled by sqrt(w).
             J = np.atleast_2d(J)[:, A]
-            e = np.atleast_1d(e)
-            rows.append(np.sqrt(w) * J)
-            rhs.append(np.sqrt(w) * ((0 if ff is None else np.atleast_1d(ff)) + LAM * e))
+            v = (0 if ff is None else np.atleast_1d(ff)) + LAM * np.atleast_1d(e)
+            if primary:
+                prows.append(J)
+                prhs.append(v * np.ones(J.shape[0]))
+            else:
+                rows.append(np.sqrt(w) * J)
+                rhs.append(np.sqrt(w) * v)
 
         # 1. Feet planted (or following a stepping trajectory).
         feetd = goal.get('feet') or {}          # feet with a moving target (stepping)
@@ -327,8 +349,8 @@ class WholeBodyIK:
             Td, vd = feetd.get(f, (self.feet[f], np.zeros(3)))
             T = fk.T[f]
             Jv, Jw = fk.jac(f, T[:3, 3])
-            add(Jv, Td[:3, 3] - T[:3, 3], W_FEET, vd)          # foot position (3 rows)
-            add(Jw, eR(Td[:3, :3], T[:3, :3]), W_FEET)         # foot orientation (3 rows)
+            add(Jv, Td[:3, 3] - T[:3, 3], W_FEET, vd, primary=True)     # foot position (3 rows)
+            add(Jw, eR(Td[:3, :3], T[:3, :3]), W_FEET, primary=True)    # foot orientation (3 rows)
 
         # 2. Left hand on the handle (relative to the sword).
         #Handle transformation matrix
@@ -339,12 +361,12 @@ class WholeBodyIK:
             Jvh, Jwh = fk.jac('sword_handle_link', ph)
             JvL, JwL = fk.jac(self.hand['left'], pL)
             # Relative position: the handle spot and the fist move together.
-            add(Jvh - JvL, pL - ph, W_GRIP)      # d/dt(ph - pL) = -LAM*(ph-pL)
+            add(Jvh - JvL, pL - ph, W_GRIP, primary=True)   # d/dt(ph - pL) = -LAM*(ph-pL)
             # Relative axis: the fist's z axis lines up with the handle axis.
             # Projected with P so rotation about the fist's own axis is free.
             zL, zh = TL[:3, 2], Th[:3, 2]
             P = np.eye(3) - np.outer(zL, zL)
-            add(P @ (JwL - Jwh), cross(zL, zh), W_GRIP)
+            add(P @ (JwL - Jwh), cross(zL, zh), W_GRIP, primary=True)
 
         # 3. Balance: COM inside the support polygon (deadband per edge),
         #    plus a gentle pull toward its center.
@@ -544,27 +566,75 @@ class WholeBodyIK:
                             wristAngleError,
                             wristWeight)
 
-        Abig = np.vstack(rows)                   # the big weighted Jacobian
+        rows.append(np.sqrt(SECONDARY_DAMP) * np.eye(len(A)))   # prefer slower
+        rhs.append(np.zeros(len(A)))
+        Abig = np.vstack(rows)                   # SECONDARY: the big weighted Jacobian
         b = np.concatenate(rhs)                  # and its right-hand side
+        J1 = np.vstack(prows)                    # PRIMARY: feet (+ grip) Jacobian
+        v1 = np.concatenate(prhs)                # and the velocities they must have
 
-        # Solve, enforcing joint limits as an active set: any joint that
-        # would cross a limit is stopped exactly at it, and the remaining
-        # joints are re-solved to make up for it (instead of clipping
-        # afterwards, which would silently break the hard tasks).
+        # Two-level solve (null-space projection):
+        #   1. primary   qp = J1^+ v1  (minimum-norm, exact; damped SVD so it
+        #                stays bounded near singular poses, e.g. straight legs)
+        #   2. secondary qdot = qp + N y,  N = basis of the null space of J1,
+        #                y = weighted least squares of all the other tasks.
+        #      Anything in N cannot change the primary tasks, so the feet and
+        #      the grip are never traded off against the others.
+        # Joint position limits, as an active set in two stages:
+        #   A. Solve the primary alone; pin only joints IT pushes past a limit.
+        #   B. Starting from A's pins, add the secondary; pin any further joints
+        #      it pushes past a limit and re-solve both levels.  B is used.
+        # (A joint pinned in B can occasionally cost the primary a little.  An
+        # earlier fallback to A plus a uniformly scaled secondary froze the
+        # whole robot whenever one joint sat at its limit, so it was removed.)
         lo_v = (lo + 1e-4 - qa) / dt            # allowed velocity range
         hi_v = (hi - 1e-4 - qa) / dt
-        fixed = np.zeros(len(A), dtype=bool)    # joints pinned at a limit
-        qdot = np.zeros(len(A))
-        for _ in range(6):
+
+        def primary(fixed, qdot):
+            # Minimum-norm primary solution over the free joints (pinned joints
+            # move by their saturated amount), and the null-space basis.
             free = ~fixed
-            bb = b - Abig[:, fixed] @ qdot[fixed]            # move pinned joints to the rhs
-            qdot[free] = np.linalg.lstsq(Abig[:, free], bb, rcond=None)[0]
-            over = free & ((qdot < lo_v) | (qdot > hi_v))   # would cross a limit?
-            if not over.any():
-                break                                        # all within limits: done
-            qdot[over] = np.clip(qdot[over], lo_v[over], hi_v[over])   # stop at the limit
-            fixed |= over
+            v1f = v1 - J1[:, fixed] @ qdot[fixed]
+            U, S, Vt = np.linalg.svd(J1[:, free], full_matrices=True)
+            r = int(np.sum(S > PRIMARY_RANK_TOL * S[0]))     # numerical rank
+            Sinv = S[:r] / (S[:r]**2 + PRIMARY_DAMP**2)      # damped inverse
+            return Vt[:r].T @ (Sinv * (U[:, :r].T @ v1f)), Vt[r:].T
+
+        def secondary(fixed, qdot, qp, N):
+            # Weighted least squares of the secondary rows within span(N).
+            free = ~fixed
+            A2f = Abig[:, free]
+            AN = A2f @ N
+            bb = b - Abig[:, fixed] @ qdot[fixed] - A2f @ qp
+            return N @ np.linalg.solve(AN.T @ AN, AN.T @ bb)
+
+        def pin_loop(qdot, fixed, with_secondary):
+            # Active set: solve, pin joints that would cross a limit, repeat.
+            qdot, fixed = qdot.copy(), fixed.copy()
+            for _ in range(len(A)):
+                qp, N = primary(fixed, qdot)
+                full = qdot.copy()
+                full[~fixed] = qp + (secondary(fixed, qdot, qp, N) if with_secondary else 0)
+                over = ~fixed & ((full < lo_v) | (full > hi_v))
+                if not over.any():
+                    return full, fixed, qp, N
+                qdot[over] = np.clip(full[over], lo_v[over], hi_v[over])   # stop at the limit
+                fixed |= over
+            return np.clip(full, lo_v, hi_v), fixed, qp, N
+
+        zero, none = np.zeros(len(A)), np.zeros(len(A), dtype=bool)
+        qA, fixA, qpA, NA = pin_loop(zero, none, False)                  # A
+        qdot, _, _, _ = pin_loop(qA * fixA, fixA, True)                  # B
         qdot = np.clip(qdot, lo_v, hi_v)        # final safety clip
+
+        # Speed limits: if any joint would move too fast, slow the WHOLE
+        # motion down uniformly.  This keeps its direction, so the primary
+        # (feet, grip) stays consistent and only lags, instead of breaking
+        # the way freezing individual joints would.
+        vmax = np.where(K.isprism[A], VMAX_PRISMATIC, VMAX_REVOLUTE)
+        over = np.max(np.abs(qdot) / vmax)
+        if over > 1.0:
+            qdot = qdot / over
 
         qn = q.copy()
         qn[A] = qa + dt * qdot                   # integrate one time step
