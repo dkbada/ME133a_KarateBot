@@ -41,7 +41,6 @@ miss distance and how much the body leaned, twisted and bent its legs.
 Other launch files:
 
 ```bash
-ros2 launch karate swing.launch.py          # arms-only vertical swing (body fixed)
 ros2 launch karate view_g1_sword.launch.py  # static model with joint sliders
 ```
 
@@ -50,7 +49,6 @@ To run just a node, without RViz (for example to check the log output):
 ```bash
 ros2 run karate body_swing
 ros2 run karate body_swing --ros-args -p model:=29
-ros2 run karate swing
 ```
 
 ## Troubleshooting
@@ -72,6 +70,5 @@ ros2 run karate swing
 | `karate/g1kin.py` | Forward kinematics, Jacobians and center of mass, read from the URDF |
 | `karate/wholebody.py` | Whole-body IK (strict feet + grip, weighted everything else), startup, swing scripts |
 | `karate/body_swing.py` | ROS node for the whole-body demo (`model` parameter, target list) |
-| `karate/swingplanner.py`, `karate/swing.py` | Arms-only two-handed grip planner and its node (23 DOF only) |
 | `launch/*.launch.py` | Launch files above |
 | `meshes/` | G1 STL meshes (from Unitree's `unitree_ros`) |

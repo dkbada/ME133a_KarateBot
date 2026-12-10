@@ -8,8 +8,7 @@ from sensor_msgs.msg import JointState
 from interactive_markers.interactive_marker_server import InteractiveMarkerServer
 from visualization_msgs.msg import (
     InteractiveMarker, InteractiveMarkerControl, InteractiveMarkerFeedback, Marker)
-from karate.wholebody import WholeBodyIK, FEET, LEFT_ON_HANDLE
-from karate.swingplanner import READY_SEED, armjoints
+from karate.wholebody import WholeBodyIK, FEET, LEFT_ON_HANDLE, READY_SEED, armjoints
 
 
 def neutral_goal(p):

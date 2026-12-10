@@ -40,8 +40,39 @@ import numpy as np
 from karate.g1kin import Kinematics, Rotn, cross            # FK, Jacobians, helpers
 from scipy.optimize import least_squares    # used once, for the cut's arm shape
 
-from karate.swingplanner import (READY_SEED, READY_THETA, READY_HANDLE,
-                                 armjoints, GRIP, LEFT_ON_HANDLE)   # grip geometry
+
+
+######################################################################
+# Grip geometry and ready stance (moved here from the old swingplanner.py).
+
+# Arm joint names (5 per arm).
+def armjoints(side):
+    return [f'{side}_shoulder_pitch_joint', f'{side}_shoulder_roll_joint',
+            f'{side}_shoulder_yaw_joint',   f'{side}_elbow_joint',
+            f'{side}_wrist_roll_joint']
+
+
+# Grip geometry (meters), measured from the rubber hand meshes.
+GRIP = {
+    # Handle origin expressed in the right-hand frame (matches the URDF
+    # joint 'right_hand_to_sword').
+    'right': np.array([0.20,  0.005, -0.04]),
+    # Left fist center in the left-hand frame (mirror of the right).
+    'left':  np.array([0.20, -0.005,  0.00]),
+}
+# Where the left fist sits along the handle (handle frame z).
+LEFT_ON_HANDLE = -0.065
+
+# Ready stance: blade 30 deg forward, handle at (x,z) = (0.32, 0.95).
+READY_THETA  = 30.0
+READY_HANDLE = np.array([0.32, 0.95])
+
+# Seed joint values (pitch, roll, yaw, elbow, wrist) for the ready stance:
+# a natural two-handed grip, used as the starting guess for the arm solves.
+READY_SEED = {
+    'right': np.array([-1.31, -0.81,  1.51, 0.05,  1.93]),
+    'left':  np.array([-0.74,  0.70, -1.22, 0.02, -1.41]),
+}
 
 
 ######################################################################

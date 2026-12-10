@@ -29,7 +29,6 @@ setup(
     # Executables: 'ros2 run karate <name>' runs module:function.
     entry_points={
         'console_scripts': [
-            'swing = karate.swing:main',              # arms-only swing (table playback)
             'body_swing = karate.body_swing:main',    # whole-body IK swing
             'interactive = karate.interactive:main',
         ],
