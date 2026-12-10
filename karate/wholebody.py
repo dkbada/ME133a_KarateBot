@@ -11,12 +11,9 @@
    "motion cost" row (posture), so cheap joints (arms) move first and
    expensive ones (legs, pelvis tilt) only when the tasks require it.
 
-   STANCE: the robot starts with its feet side by side and can step into a
-   staggered stance (left or right foot forward) at startup, by the same IK:
-   shift the COM over the support foot, swing the other foot forward along
-   an arc, then re-center the COM over the new, longer support polygon.
+   STANCE: the feet stay planted side by side (parallel) throughout.
 
-   HORIZONTAL CUT (all stances): after each vertical strike, the
+   HORIZONTAL CUT: after each vertical strike, the
    robot winds up with the blade to its right and sweeps it level through
    the dummy's neck to the left.  The wrists only roll, so the blade stays
    tilted up HCUT_ELEV while the cut point travels level.  The waist drives
@@ -119,7 +116,7 @@ CROUCH     = 0.05   # ready stance lowers the pelvis 5 cm (knees bent)
 THETA_UP   = -40.0  # raised blade angle (deg from vertical, + = forward)
 THETA_HIT  = 55.0   # preferred blade angle at the hit
 RAISE_DXZ  = np.array([-0.08, 0.32])    # handle offset, ready -> raised
-# Horizontal cut (all stances): the contact point sweeps level
+# Horizontal cut: the contact point sweeps level
 # through the dummy's neck, the sword turning about the body's vertical axis.
 # The blade cannot be held level: the wrists only roll, so the handle stays
 # perpendicular to both forearms, and with the hands in front of the body
@@ -129,6 +126,11 @@ HCUT_S     = CUT_S  # contact point up the blade (same as the vertical strike)
 HCUT_ELEV  = 40.0   # blade elevation above horizontal during the cut (deg)
 HCUT_DZ    = -0.11  # aim point: the neck, 0.11 m below the head center
 HSWEEP     = 50.0   # sweep from 50 deg right of the target to 50 deg left (deg)
+# Too-close rule: a vertical cylinder of this radius around the robot (axis
+# through the mid-feet point).  If a target's aim point is inside it, the
+# sword cannot reach it without passing through the robot's own body, so that
+# target is not cut: the robot just holds its ready pose facing it.
+CUT_MIN_DIST = 0.70  # m
 HFACE      = 1.0    # chest turns with the blade (fraction of the sweep angle):
                     # the waist and hips drive the cut, the arms hold their shape
 HARM_MU    = 5.0   # during the horizontal cut, arms (and waist) are this much #25
@@ -143,14 +145,21 @@ COM_MARGIN = 0.04
 FOOT_CORNERS = np.array([[-0.05, 0.025, -0.03], [-0.05, -0.025, -0.03],
                          [ 0.12, 0.030, -0.03], [ 0.12, -0.030, -0.03]])
 
-# Stances: which foot steps forward, and how far.
-STANCES = ('parallel', 'left', 'right')
-STEP_LEN  = 0.22    # forward step (m)
-STEP_DROP = 0.04    # extra pelvis drop for the staggered stance (m)
-COM_MARGIN_1 = 0.01 # smaller margin when standing on one (narrow) foot
-STEP_LIFT = 0.06    # foot clearance during the step (m)
-STEP_T    = (1.0, 1.0, 1.0, 0.5)     # shift COM, swing foot, settle, hold (s)
 STARTUP   = 3.0     # joint blend from the zero pose into the ready crouch (s)
+
+# Self-collision avoidance (a weighted SECONDARY task).  Body parts and the
+# sword are spheres/capsules (segment + radius), each fixed to one link.  For
+# every pair in COLL_PAIRS a barrier switches on smoothly once the two come
+# within COLL_BUF of COLL_SAFE clearance, and pushes them apart along the
+# line between their closest points.
+W_COLL    = 3000.0
+COLL_SAFE = 0.01      # clearance to keep (m)
+COLL_BUF  = 0.04      # barrier starts this much before that (m)
+COLL_PAIRS = [('blade', 'head'), ('blade', 'torso'), ('blade', 'pelvis'),
+              ('pommel', 'head'), ('pommel', 'torso'), ('pommel', 'pelvis'),
+              ('pommel', 'left_thigh'), ('pommel', 'right_thigh'),
+              ('left_forearm', 'head'), ('right_forearm', 'head'),
+              ('left_forearm', 'torso'), ('right_forearm', 'torso')]
 
 # Robot models.  Everything model-specific lives here; WholeBodyIK detects
 # the model from the URDF (the 29-DOF one has wrist pitch/yaw joints).
@@ -178,9 +187,10 @@ MODELS = {
                     'left':  np.array([0.075, -0.008,  0.00])},
            'wrists': ['wrist_roll', 'wrist_pitch', 'wrist_yaw'],
            # The wrists free the blade angle: the vertical strike can finish
-           # flatter (80 deg from vertical) and the horizontal cut can hold the
-           # blade nearly level (10 deg).  Chosen from simulation sweeps.
-           'theta_hit': 60.0, 'hcut_elev': 10.0, 'hcut_dz': HCUT_DZ},
+           # flatter (60 deg from vertical, the flattest that keeps both hands
+           # on the handle) and the horizontal cut can hold the blade at 20 deg
+           # (flatter pushes the pommel into the chest).  From simulation sweeps.
+           'theta_hit': 60.0, 'hcut_elev': 20.0, 'hcut_dz': HCUT_DZ},
 }
 
 # Joint name groups (as in the URDF).
@@ -215,6 +225,30 @@ def blade_dir(theta_deg, psi):
     # Start pointing up (z), tilt forward about y by theta, then turn the
     # whole swing plane about the vertical by the heading psi.
     return Rotz(psi) @ Roty(np.radians(theta_deg)) @ np.array([0, 0, 1.0])
+
+
+def closest_points(p1, q1, p2, q2):
+    '''Closest points between segments p1-q1 and p2-q2 (either may be a point).'''
+    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
+    a, e, f = d1 @ d1, d2 @ d2, d2 @ r
+    if a < 1e-12 and e < 1e-12:
+        return p1, p2
+    if a < 1e-12:
+        s, t = 0.0, np.clip(f / e, 0.0, 1.0)
+    else:
+        c = d1 @ r
+        if e < 1e-12:
+            s, t = np.clip(-c / a, 0.0, 1.0), 0.0
+        else:
+            b = d1 @ d2
+            den = a * e - b * b
+            s = np.clip((b * f - c * e) / den, 0.0, 1.0) if den > 1e-12 else 0.0
+            t = (b * s + f) / e
+            if t < 0.0:
+                s, t = np.clip(-c / a, 0.0, 1.0), 0.0
+            elif t > 1.0:
+                s, t = np.clip((b - c) / a, 0.0, 1.0), 1.0
+    return p1 + d1 * s, p2 + d2 * t
 
 
 def group_of(name):
@@ -259,6 +293,31 @@ class WholeBodyIK:
         # Feet start where they are in the standing (all-zero) pose.
         fk = K.fk_all(np.zeros(K.N))
         self.set_feet({f: fk.T[f].copy() for f in FEET})
+
+        # Self-collision shapes: name -> (link, end 0, end 1, radius), with the
+        # ends in the link frame (a sphere has both ends equal).  Head, torso
+        # and pelvis sizes measured from their meshes; the limbs run along the
+        # joint offsets in the URDF; the sword from its URDF geometry.
+        def joint_xyz(name):                 # a joint's origin in its parent link
+            return K.joints_by_name(name)[4][:3, 3]
+        shapes = {
+            'head':   ('head_link', [0.004, 0, 0.43], [0.004, 0, 0.43], 0.10),
+            'torso':  ('torso_link', [0.01, 0, 0.04], [0.01, 0, 0.24], 0.09),
+            'pelvis': ('pelvis', [0, 0, -0.07], [0, 0, -0.07], 0.09),
+            # blade: from just above the guard to the tip
+            'blade':  ('sword_blade_link', [0, 0, 0.05], [0, 0, 0.82], 0.03),
+            # pommel: the end of the handle, 12 cm behind the handle center
+            'pommel': ('sword_handle_link', [0, 0, -0.12], [0, 0, -0.12], 0.035)}
+        wrist = {'23': 'wrist_roll_joint', '29': 'wrist_roll_joint'}[self.model]
+        for side in ('left', 'right'):
+            # thigh: hip yaw link, from its origin to the knee joint
+            shapes[f'{side}_thigh'] = (f'{side}_hip_yaw_link', [0, 0, 0],
+                                       joint_xyz(f'{side}_knee_joint'), 0.06)
+            # forearm: elbow link, from the elbow to the wrist joint
+            shapes[f'{side}_forearm'] = (f'{side}_elbow_link', [0, 0, 0],
+                                         joint_xyz(f'{side}_{wrist}'), 0.04)
+        self.shapes = {k: (l, np.array(a, float), np.array(b, float), r)
+                       for k, (l, a, b, r) in shapes.items()}
 
     def arms(self, side):
         '''Arm joint names for one side (shoulder, elbow, this model's wrists).'''
@@ -309,10 +368,6 @@ class WholeBodyIK:
              psi         : swing plane heading
              wcut        : weight of the cut point task
              pelvis_z    : optional desired pelvis height (ready computation)
-             feet        : optional {foot: (T_desired, v_desired)} (stepping)
-             support     : optional list of feet supporting the body
-             com_xy, wcom: optional COM target (xy) and its weight
-             com_margin  : optional support polygon margin
              grip        : False to switch off the left-hand grip task
              qnomdot     : optional velocity of a moving posture target
              cut_s       : optional cut point distance up the blade (m)
@@ -342,14 +397,12 @@ class WholeBodyIK:
                 rows.append(np.sqrt(w) * J)
                 rhs.append(np.sqrt(w) * v)
 
-        # 1. Feet planted (or following a stepping trajectory).
-        feetd = goal.get('feet') or {}          # feet with a moving target (stepping)
+        # 1. Feet planted.
         for f in FEET:
-            # Desired pose/velocity: the stepping target, else stay planted.
-            Td, vd = feetd.get(f, (self.feet[f], np.zeros(3)))
+            Td = self.feet[f]                    # where this foot is planted
             T = fk.T[f]
             Jv, Jw = fk.jac(f, T[:3, 3])
-            add(Jv, Td[:3, 3] - T[:3, 3], W_FEET, vd, primary=True)     # foot position (3 rows)
+            add(Jv, Td[:3, 3] - T[:3, 3], W_FEET, primary=True)         # foot position (3 rows)
             add(Jw, eR(Td[:3, :3], T[:3, :3]), W_FEET, primary=True)    # foot orientation (3 rows)
 
         # 2. Left hand on the handle (relative to the sword).
@@ -372,18 +425,16 @@ class WholeBodyIK:
         #    plus a gentle pull toward its center.
         c = fk.com(self.robotlinks)[:2]          # COM, ground projection (x, y)
         Jc = fk.comjac(self.robotlinks)[:2]      # its 2xN Jacobian
-        support = goal.get('support', FEET)      # which feet carry the weight
-        poly = self.support_polygon([feetd.get(f, (self.feet[f],))[0] for f in support])
+        poly = self.support_polygon([self.feet[f] for f in FEET])   # outline of both feet
         for i in range(len(poly)):
             p0, p1 = poly[i], poly[(i + 1) % len(poly)]   # one edge
             t = (p1 - p0) / np.linalg.norm(p1 - p0)       # edge direction
             n = np.array([t[1], -t[0]])              # outward normal (ccw)
             # How far the COM is past the shrunk edge (positive = too far).
-            viol = n @ (c - p0) + goal.get('com_margin', COM_MARGIN)
+            viol = n @ (c - p0) + COM_MARGIN
             if viol > 0:
                 add(n @ Jc, -viol, W_COM)        # push it back (only when violated)
-        cxy = goal.get('com_xy', poly.mean(axis=0))   # preferred COM location
-        add(Jc, cxy - c, goal.get('wcom', W_COM_C))
+        add(Jc, poly.mean(axis=0) - c, W_COM_C)   # gentle pull to the middle of the feet
 
         # 4. Sword: cut point and blade direction.
         a = Th[:3, 2]                            # current blade direction (handle z)
@@ -566,6 +617,28 @@ class WholeBodyIK:
                             wristAngleError,
                             wristWeight)
 
+        ##############################################################
+        # 11. NO SELF-COLLISION: smooth barrier per close pair (sword,
+        #     pommel and forearms against head, torso, pelvis, thighs).
+        ##############################################################
+        seg = {}                                   # each shape in the world, once
+        for name, (l, a0, a1, r) in self.shapes.items():
+            T = fk.T[l]
+            seg[name] = (l, T[:3, :3] @ a0 + T[:3, 3], T[:3, :3] @ a1 + T[:3, 3], r)
+        for na, nb in COLL_PAIRS:
+            la, a0, a1, ra = seg[na]
+            lb, b0, b1, rb = seg[nb]
+            pa, pb = closest_points(a0, a1, b0, b1)
+            dv = pa - pb
+            dist = np.linalg.norm(dv)
+            gap = dist - ra - rb                    # surface clearance
+            if gap < COLL_SAFE + COLL_BUF and dist > 1e-6:
+                n = dv / dist                       # pushes a away from b
+                act = min((COLL_SAFE + COLL_BUF - gap) / COLL_BUF, 2.0)   # 0..2, smooth
+                Ja, _ = fk.jac(la, pa)
+                Jb, _ = fk.jac(lb, pb)
+                add(n @ (Ja - Jb), COLL_SAFE + COLL_BUF - gap, W_COLL * act**2)
+
         rows.append(np.sqrt(SECONDARY_DAMP) * np.eye(len(A)))   # prefer slower
         rhs.append(np.zeros(len(A)))
         Abig = np.vstack(rows)                   # SECONDARY: the big weighted Jacobian
@@ -665,86 +738,23 @@ class WholeBodyIK:
             q = self.step(q, 0.01, goal, qnom)
         return q
 
-    def stance_startup(self, stance, ptarget, dt=0.01):
-        '''Startup motion into the requested stance, as a list of joint
-           vectors at dt.  Blends from the zero pose into the side-by-side
-           ready crouch, then (for 'left'/'right') steps that foot forward
-           STEP_LEN by whole-body IK.  Updates the planted feet and returns
-           (trajectory, final ready configuration).'''
-        if stance not in STANCES:
-            raise ValueError(f'stance must be one of {STANCES}')
+    def startup(self, ptarget, dt=0.01):
+        '''Startup motion, as a list of joint vectors at dt: blend from the
+           zero pose into the ready crouch, through the IK so the feet stay
+           flat on the floor (the grip switches on once the left hand
+           arrives).  Returns (trajectory, final ready configuration).'''
         K = self.kin
         q0 = self.target_q(np.zeros(K.N), ptarget)   # zero pose (standing straight)
-        qpar = self.ready_pose(ptarget)              # side-by-side ready crouch
-        # Blend into the ready crouch, through the IK so the feet stay flat
-        # on the floor (the grip switches on once the left hand arrives).
+        qready = self.ready_pose(ptarget)            # ready crouch
         n = int(round(STARTUP / dt))
         q, traj = q0.copy(), []
         for i in range(n + 30):                  # + 0.3 s to settle with the grip on
             t = (i + 1) * dt
             s = quintic(t, STARTUP)              # blend fraction 0 -> 1
             sd = (quintic(t + dt, STARTUP) - s) / dt   # its rate
-            goal = {'grip': t > STARTUP, 'qnomdot': (qpar - q0) * sd}
-            q = self.step(q, dt, goal, q0 + (qpar - q0) * s)   # posture follows the blend
+            goal = {'grip': t > STARTUP, 'qnomdot': (qready - q0) * sd}
+            q = self.step(q, dt, goal, q0 + (qready - q0) * s)   # posture follows the blend
             traj.append(q)
-        if stance == 'parallel':
-            return traj, q                       # no step needed
-        qpar = q
-
-        swing = f'{stance}_ankle_roll_link'      # the foot that steps
-        stand = [f for f in FEET if f != swing][0]   # the foot that stays
-        T0 = self.feet[swing].copy()             # where the stepping foot starts
-        T1 = T0.copy()
-        T1[0, 3] += STEP_LEN                     # ... and where it lands
-        newfeet = dict(self.feet)
-        newfeet[swing] = T1
-
-        # Sword ready pose relative to the mid-feet point, moved with it.
-        Th, pc, c0 = self.tool(qpar)
-        a = Th[:3, 2]                            # keep the blade direction
-        rel = pc - self.F                        # cut point relative to mid-feet
-        Fnew = 0.5 * (T1[:3, 3] + self.feet[stand][:3, 3])   # new mid-feet point
-        Fnew[2] = 0.0
-        cstand = self.support_polygon([self.feet[stand]]).mean(axis=0)            # stance foot center
-        cnew = self.support_polygon([newfeet[f] for f in FEET]).mean(axis=0)     # new stance center
-
-        q = qpar.copy()
-        zp0 = self.kin.fk_all(qpar).T['pelvis'][2, 3]      # starting pelvis height
-        tshift, tswing, tsettle, thold = STEP_T
-        total = sum(STEP_T)
-        landed = False                           # becomes True once the foot is planted
-        for i in range(int(round(total / dt))):
-            t = (i + 1) * dt
-            goal = {'psi': 0.0, 'a': a, 'wcut': 20.0}
-            sw = quintic(t, total)                   # sword moves along
-            goal['cut'] = self.F + rel + (Fnew - self.F) * sw
-            goal['pelvis_z'] = zp0 - STEP_DROP * quintic(t, tshift + tswing)   # sink a bit
-            if t <= tshift:                         # 1. COM over stance foot
-                s = quintic(t, tshift)
-                goal['com_xy'] = c0[:2] + (cstand - c0[:2]) * s
-                goal['wcom'] = 300.0
-            elif t <= tshift + tswing:              # 2. swing the foot
-                s = quintic(t - tshift, tswing)
-                s2 = quintic(t - tshift + dt, tswing)       # next step (for velocity)
-                Td = T0.copy()
-                Td[:3, 3] = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * s   # forward ...
-                Td[2, 3] += STEP_LIFT * np.sin(np.pi * s)              # ... in an arc
-                p2 = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * s2
-                p2[2] += STEP_LIFT * np.sin(np.pi * s2)
-                goal['feet'] = {swing: (Td, (p2 - Td[:3, 3]) / dt)}
-                goal['support'] = [stand]            # COM stays over it
-                goal['com_margin'] = COM_MARGIN_1
-                goal['com_xy'], goal['wcom'] = cstand, 1.0
-            else:                                   # 3./4. settle, re-center
-                if not landed:                      # foot is down: plant it
-                    self.set_feet(newfeet)
-                    landed = True
-                s = quintic(t - tshift - tswing, tsettle)
-                goal['com_xy'] = cstand + (cnew - cstand) * s
-                goal['wcom'] = 300.0
-            q = self.step(q, dt, goal, qpar)
-            traj.append(q)
-        self.set_feet(newfeet)                   # the new stance from here on
         return traj, q
 
     def arm_shape(self, qbase, h, a):
@@ -1055,9 +1065,27 @@ class SwingScript:
             return tgt + np.array([0, 0, self.hcut_dz]), HCUT_S
         return tgt, CUT_S
 
+    def too_close(self, k):
+        '''True if swing k's target is inside the CUT_MIN_DIST cylinder.'''
+        tgt = self.targets[k % len(self.targets)]
+        return np.hypot(tgt[0] - self.F[0], tgt[1] - self.F[1]) < CUT_MIN_DIST
+
+    def _ready_goal(self, t):
+        '''Hold the ready pose facing this swing's target (no cut).'''
+        k = self.phase(t)[0]
+        tgt = self.targets[k % len(self.targets)]
+        psi = self.ik.heading(tgt)
+        a = blade_dir(self.th_ready, psi)
+        cut = self._handle('ready', psi) + CUT_S * a
+        return tgt, {'cut': cut, 'cutdot': np.zeros(3), 'a': a, 'adot': np.zeros(3),
+                     'psi': psi, 'wcut': W_CUT['other']}
+
     def goal(self, t, dt):
         '''Target position, phase name and the IK goal dict at time t.'''
-        name = self.phase(t)[1]
+        k, name = self.phase(t)[:2]
+        if name not in ('move', 'hold') and self.too_close(k):
+            tgt, g = self._ready_goal(t)        # target too close: skip its cuts
+            return tgt, name, g
         if name in dict(self.HPHASES):
             return self._hgoal(t, dt)
         tgt, h, th, psi, name = self.state(t)

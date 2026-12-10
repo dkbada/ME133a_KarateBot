@@ -21,22 +21,20 @@ rebuilding. Run `source install/setup.bash` in every new terminal.
 Main demo: whole-body swing at a moving target (all joints, including legs and waist):
 
 ```bash
-ros2 launch karate body_swing.launch.py                  # feet together
-ros2 launch karate body_swing.launch.py stance:=left     # left foot steps forward
-ros2 launch karate body_swing.launch.py stance:=right    # right foot steps forward
+ros2 launch karate body_swing.launch.py
 ```
 
-Add `model:=29` to any of these for the 29-DOF G1, for example:
+Add `model:=29` for the 29-DOF G1:
 
 ```bash
 ros2 launch karate body_swing.launch.py model:=29
-ros2 launch karate body_swing.launch.py model:=29 stance:=right
 ```
 
-In every stance, each target gets a vertical strike (to the head) and then a
-horizontal cut (right to left, through the neck).
+The feet stay planted side by side. Each target gets a vertical strike (to the
+head) and then a horizontal cut (right to left, through the neck). Targets
+closer than 0.70 m are not cut.
 
-The robot plans its startup (about 5 s), steps into the stance, then attacks
+The robot plans its startup (about 5 s), crouches into its ready pose, then attacks
 12 targets in turn and repeats. Each hit is logged in the terminal, with the
 miss distance and how much the body leaned, twisted and bent its legs.
 
@@ -50,8 +48,8 @@ ros2 launch karate view_g1_sword.launch.py  # static model with joint sliders
 To run just a node, without RViz (for example to check the log output):
 
 ```bash
-ros2 run karate body_swing --ros-args -p stance:=parallel
-ros2 run karate body_swing --ros-args -p model:=29 -p stance:=left
+ros2 run karate body_swing
+ros2 run karate body_swing --ros-args -p model:=29
 ros2 run karate swing
 ```
 
@@ -72,8 +70,8 @@ ros2 run karate swing
 | `urdf/g1_23dof_sword.urdf` | 23-DOF G1 + sword (fixed to the right hand) + straw dummy target, with a virtual floating base |
 | `urdf/g1_29dof_sword.urdf` | Same for the 29-DOF G1 (3-joint wrists, waist that also bends) |
 | `karate/g1kin.py` | Forward kinematics, Jacobians and center of mass, read from the URDF |
-| `karate/wholebody.py` | Whole-body IK (one weighted least-squares over all joints), stances, swing scripts |
-| `karate/body_swing.py` | ROS node for the whole-body demo (`model` and `stance` parameters, target list) |
+| `karate/wholebody.py` | Whole-body IK (strict feet + grip, weighted everything else), startup, swing scripts |
+| `karate/body_swing.py` | ROS node for the whole-body demo (`model` parameter, target list) |
 | `karate/swingplanner.py`, `karate/swing.py` | Arms-only two-handed grip planner and its node (23 DOF only) |
 | `launch/*.launch.py` | Launch files above |
 | `meshes/` | G1 STL meshes (from Unitree's `unitree_ros`) |

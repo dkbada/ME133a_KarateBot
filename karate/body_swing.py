@@ -9,9 +9,8 @@
 
    Parameters:  model    '23' (default) or '29' (G1 with 3-joint wrists and
                          a waist that also bends)
-                stance   'parallel' (default), 'left' or 'right' foot forward
-                         In every stance, each target gets a vertical strike
-                         and then a horizontal cut (right to left).
+   The feet stay planted side by side.  Each target gets a vertical strike
+   and then a horizontal cut (right to left).
 
    The target (straw dummy head) cycles through TARGETS.  For each one the
    robot turns to face it, raises the sword, strikes so the blade's cut
@@ -32,12 +31,12 @@ from rclpy.node                  import Node
 from rcl_interfaces.msg          import ParameterDescriptor
 from sensor_msgs.msg             import JointState
 
-from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, STANCES, MODELS
+from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, MODELS
 
 #TIP TF NODE VISUALIZATION IMPORTS ########################################################################################################################
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import StaticTransformBroadcaster
-from karate.wholebody import CUT_S
+from karate.wholebody import CUT_S, CUT_MIN_DIST
 
 # Target head positions (x fwd, y left, z up) in meters, and what each shows.
 TARGETS = [
@@ -47,10 +46,10 @@ TARGETS = [
     (0.78,  0.35, 1.25),    # 4 left: turn the torso
     (1.00, -0.30, 1.10),    # 5 right, far and low: everything together
     (0.65,  0.00, 1.55),    # 6 close and high: lean back, straighten up
-    # Further out: a staggered stance (step forward) helps here.
+    # Further out: needs a deep lean, partly out of reach.
     (1.20,  0.00, 1.20),    # 7 far ahead: deep lean
-    (1.20,  0.30, 1.15),    # 8 far left: lean + turn (left-forward stance wins)
-    (1.20, -0.30, 1.15),    # 9 far right: lean + turn (right-forward wins)
+    (1.20,  0.30, 1.15),    # 8 far left: lean + turn
+    (1.20, -0.30, 1.15),    # 9 far right: lean + turn
     (1.30,  0.00, 1.00),    # 10 far and low: lean + crouch
     (1.40,  0.00, 1.20),    # 11 very far: partial reach, stay balanced
     (1.55,  0.00, 1.20),    # 12 out of reach: best effort, stay balanced
@@ -88,23 +87,16 @@ class BodySwingNode(Node):
             self.ik = WholeBodyIK(f.read())
         K = self.ik.kin
 
-        # Stance: 'parallel' (feet side by side), 'left' or 'right' (that
-        # foot steps forward at startup).  ros2 launch ... stance:=left
-        stance = self.declare_parameter('stance', 'parallel').value
-        if stance not in STANCES:
-            self.get_logger().error(f"stance '{stance}' unknown, use one of {STANCES}")
-            raise SystemExit(1)                 # refuse to start with a bad stance
-
-        # Plan the whole startup motion now (takes a few seconds), then play
-        # it back: zero pose -> ready crouch -> (step into the stance).
-        self.get_logger().info(f"G1 {model} DOF: planning the startup into the '{stance}' stance...")
-        self.startup, self.qready = self.ik.stance_startup(stance, TARGETS[0])
+        # Plan the startup motion now (takes a few seconds), then play it
+        # back: zero pose -> ready crouch (feet side by side).
+        self.get_logger().info(f"G1 {model} DOF: planning the startup...")
+        self.startup, self.qready = self.ik.startup(TARGETS[0])
         self.tstart = len(self.startup) * 0.01          # startup duration (s)
         # The swing script works relative to the ready pose's handle and blade angle.
         Th, _, _ = self.ik.tool(self.qready)
         theta = np.degrees(np.arctan2(Th[0, 2], Th[2, 2]))   # blade angle from vertical
-        # Add the horizontal cut after each vertical strike (all stances;
-        # solves its arm shape once, from this stance's ready pose).
+        # Add the horizontal cut after each vertical strike (solves its arm
+        # shape once, from the ready pose).
         horizontal = True
         self.script = SwingScript(self.ik, TARGETS, Th[:3, 3], theta,
                                   horizontal=horizontal, qready=self.qready)
@@ -145,9 +137,17 @@ class BodySwingNode(Node):
             self.q = self.ik.target_q(self.q, tgt)        # move the dummy
             self.q = self.ik.step(self.q, dt, goal, self.qready)   # one whole-body IK step
             k, phase, tc, T = self.script.phase(ts)
-            if phase == 'hit' and tc >= T - 0.05 and k != self.reported:
+            if self.script.too_close(k):
+                # Target inside the too-close cylinder: no cut, just say so once.
+                if phase == 'hit' and k != self.reported:
+                    self.reported = self.hreported = k
+                    d = np.hypot(*(np.asarray(tgt[:2]) - self.script.F[:2]))
+                    self.get_logger().info(
+                        f'target {k % len(TARGETS) + 1} at {tuple(np.round(tgt, 2))}: '
+                        f'too close ({d:.2f} m < {CUT_MIN_DIST:.2f} m), cut skipped')
+            elif phase == 'hit' and tc >= T - 0.05 and k != self.reported:
                 self.report(k, tgt)                       # log the result once per swing
-            if phase == 'hcut':
+            if phase == 'hcut' and not self.script.too_close(k):
                 # Horizontal cut: track how close the cut point gets to the neck.
                 aim, cut_s = self.script.aim(ts)
                 _, pc, _ = self.ik.tool(self.q, cut_s)
