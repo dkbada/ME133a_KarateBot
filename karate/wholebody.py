@@ -68,6 +68,13 @@ ELBOW_MARGIN = 0.03  # Minimum desired distance below the shoulder-hand midpoint
 W_ELBOW_OUT = 50.0     # Priority of keeping elbows away from the torso
 ELBOW_OUT_MARGIN = 0.16  # Minimum lateral distance from torso centerline (m)
 
+#TASK 10: STRAIGHT WRIST PREF
+W_WRIST_PITCH = 10.0
+WRIST_PITCH_MARGIN = np.radians(15.0)
+
+W_WRIST_YAW = 3.0
+WRIST_YAW_MARGIN = np.radians(15.0)
+
 LAM = 35.0          # task error feedback gain (1/s)
 KP  = 2.0           # posture pull toward the ready stance (1/s)
 
@@ -109,7 +116,7 @@ HCUT_DZ    = -0.11  # aim point: the neck, 0.11 m below the head center
 HSWEEP     = 50.0   # sweep from 50 deg right of the target to 50 deg left (deg)
 HFACE      = 1.0    # chest turns with the blade (fraction of the sweep angle):
                     # the waist and hips drive the cut, the arms hold their shape
-HARM_MU    = 25.0   # during the horizontal cut, arms (and waist) are this much
+HARM_MU    = 5.0   # during the horizontal cut, arms (and waist) are this much #25
                     # more reluctant to leave the feedforward posture
 # During the horizontal cut the hips stay square and the pelvis level: these
 # joint groups get this much more expensive, so the waist does the turning.
@@ -324,6 +331,7 @@ class WholeBodyIK:
             add(Jw, eR(Td[:3, :3], T[:3, :3]), W_FEET)         # foot orientation (3 rows)
 
         # 2. Left hand on the handle (relative to the sword).
+        #Handle transformation matrix
         Th, TL = fk.T['sword_handle_link'], fk.T[self.hand['left']]
         if goal.get('grip', True):
             ph = Th[:3, :3] @ np.array([0, 0, LEFT_ON_HANDLE]) + Th[:3, 3]  # spot on the handle
@@ -413,7 +421,7 @@ class WholeBodyIK:
         rhs.append(np.sqrt(mu) * ((0 if qnd is None else qnd[A]) + KP * (qnom[A] - qa)))
 
         ##############################################################
-        # 9. ELBOW-OUT POSTURE PREFERENCE
+        # 8. ELBOW-DOWN POSTURE PREFERENCE
         ##############################################################
         if self.model in ('23', '29'):
             for side in ('left', 'right'):
@@ -493,6 +501,48 @@ class WholeBodyIK:
                 add(jacobianElbowOut,
                     elbowOutError,
                     W_ELBOW_OUT)
+
+        ##############################################################
+        # 10. STRAIGHT-WRIST POSTURE PREFERENCE
+        ##############################################################
+
+        if self.model == '29':
+            for side in ('left', 'right'):
+                for joint in ('wrist_pitch', 'wrist_yaw'):
+
+                    # Select the corresponding weight and margin.
+                    if joint == 'wrist_pitch':
+                        wristWeight = W_WRIST_PITCH
+                        wristMargin = WRIST_PITCH_MARGIN
+                    else:
+                        wristWeight = W_WRIST_YAW
+                        wristMargin = WRIST_YAW_MARGIN
+
+                    # Identify the wrist joint.
+                    jointName = f'{side}_{joint}_joint'
+                    jointIndex = K.index[jointName]
+
+                    # Current wrist angle.
+                    wristAngle = q[jointIndex]
+
+                    # Nearest angle within the preferred range.
+                    desiredWristAngle = np.clip(
+                        wristAngle,
+                        -wristMargin,
+                        wristMargin
+                    )
+
+                    wristAngleError = desiredWristAngle - wristAngle
+
+                    # Jacobian for the individual wrist joint.
+                    jacobianWrist = np.zeros(K.N)
+                    jacobianWrist[jointIndex] = 1.0
+
+                    # Correct only when outside the preferred range.
+                    if abs(wristAngleError) > 0:
+                        add(jacobianWrist,
+                            wristAngleError,
+                            wristWeight)
 
         Abig = np.vstack(rows)                   # the big weighted Jacobian
         b = np.concatenate(rhs)                  # and its right-hand side

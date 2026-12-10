@@ -31,6 +31,7 @@ setup(
         'console_scripts': [
             'swing = karate.swing:main',              # arms-only swing (table playback)
             'body_swing = karate.body_swing:main',    # whole-body IK swing
+            'interactive = karate.interactive:main',
         ],
     },
 )

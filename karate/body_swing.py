@@ -34,6 +34,10 @@ from sensor_msgs.msg             import JointState
 
 from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, STANCES, MODELS
 
+#TIP TF NODE VISUALIZATION IMPORTS ########################################################################################################################
+from geometry_msgs.msg import TransformStamped
+from tf2_ros import StaticTransformBroadcaster
+from karate.wholebody import CUT_S
 
 # Target head positions (x fwd, y left, z up) in meters, and what each shows.
 TARGETS = [
@@ -56,6 +60,19 @@ TARGETS = [
 class BodySwingNode(Node):
     def __init__(self):
         super().__init__('body_swing')          # ROS node name
+
+        # Visualize the existing tracking point.
+        self.tfBroadcaster = StaticTransformBroadcaster(self)
+
+        tf = TransformStamped()
+        tf.header.stamp = self.get_clock().now().to_msg()
+        tf.header.frame_id = 'sword_handle_link'
+        tf.child_frame_id = 'tracking_point'
+
+        tf.transform.translation.z = float(CUT_S)
+        tf.transform.rotation.w = 1.0
+
+        self.tfBroadcaster.sendTransform(tf)
 
         # Robot model: '23' or '29' DOF (ros2 launch ... model:=29).
         # (Dynamic typing: 'model:=29' arrives as an integer, '23' default is text.)
