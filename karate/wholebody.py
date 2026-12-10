@@ -31,8 +31,8 @@
      blade stays in the swing plane          (  50)      1
      blade swing angle (preferred)           (   5)      1
      blade edge leads the cut                (   2)      1
-     sword stays in front of the torso plane (3000)      1 per point behind it
-              (pommel, blade root, both wrists; deadband)
+     sword stays in front of the torso plane (primary)   1 per point that would cross it
+              (pommel, blade root, both wrists; strict, like the feet and grip)
 '''
 
 import numpy as np
@@ -108,8 +108,8 @@ WRIST_YAW_MARGIN = np.radians(15.0)
 
 LAM = 35.0          # task error feedback gain (1/s)
 
-# Two-level solve: feet + grip are the strict PRIMARY task (their W_FEET /
-# W_GRIP weights are no longer used); everything else is a weighted
+# Two-level solve: feet + grip + keep-out plane are the strict PRIMARY task (the
+# W_FEET / W_GRIP weights are no longer used); everything else is a weighted
 # SECONDARY task solved in the primary's null space.
 PRIMARY_RANK_TOL = 1e-4   # singular values below this x largest count as zero
 PRIMARY_DAMP     = 0.05   # damping of the primary pseudo-inverse near singularities
@@ -160,11 +160,6 @@ HCUT_S     = CUT_S  # contact point up the blade (same as the vertical strike)
 HCUT_ELEV  = 40.0   # blade elevation above horizontal during the cut (deg)
 HCUT_DZ    = -0.11  # aim point: the neck, 0.11 m below the head center
 HSWEEP     = 50.0   # sweep from 50 deg right of the target to 50 deg left (deg)
-# Too-close rule: a vertical cylinder of this radius around the robot (axis
-# through the mid-feet point).  If a target's aim point is inside it, the
-# sword cannot reach it without passing through the robot's own body, so that
-# target is not cut: the robot just holds its ready pose facing it.
-CUT_MIN_DIST = 0.70  # m
 HFACE      = 1.0    # chest turns with the blade (fraction of the sweep angle):
                     # the waist and hips drive the cut, the arms hold their shape
 HARM_MU    = 5.0   # during the horizontal cut, arms (and waist) are this much #25
@@ -181,15 +176,15 @@ FOOT_CORNERS = np.array([[-0.05, 0.025, -0.03], [-0.05, -0.025, -0.03],
 
 STARTUP   = 3.0     # joint blend from the zero pose into the ready crouch (s)
 
-# Keep-out plane (a weighted SECONDARY task).  The whole body (head, torso,
+# Keep-out plane (a strict PRIMARY task, like the feet and the grip).  The whole body (head, torso,
 # pelvis, thighs) sits behind a vertical plane KEEPOUT_DIST in front of the
 # torso centerline, facing the way the chest faces.  If the parts of the
 # sword that can reach the body (the pommel and the blade root) and the
 # forearms' wrist ends stay in front of that plane, neither the sword nor the
 # forearms can pass through the robot.  One inequality row
-# per point, active only when the point crosses the plane (like the COM-edge
-# and elbow-out rows).
-W_KEEPOUT    = 3000.0
+# per point, added to the primary only when the motion would otherwise take the
+# point through the plane, so it never holds back a point moving away from it.
+KEEPOUT_ON   = True   # False switches the keep-out plane off (ablate:=keepout)
 KEEPOUT_DIST = 0.12   # plane distance in front of the torso centerline (m)
 KEEPOUT_TILT = True   # True: the plane leans with the torso (its forward axis),
                       # so a forward lean cannot push the chest through it;
@@ -250,7 +245,7 @@ ABLATIONS = {
     'elbowdown': ['W_ELBOW_DOWN'],                 # elbows below the shoulder-hand line
     'elbowout':  ['W_ELBOW_OUT'],                  # elbows away from the torso
     'wrist':     ['W_WRIST_PITCH', 'W_WRIST_YAW'], # straight wrists (29 DOF)
-    'keepout':   ['W_KEEPOUT'],                    # sword in front of the torso plane
+    'keepout':   ['KEEPOUT_ON'],                   # sword in front of the torso plane
 }
 
 
@@ -402,6 +397,7 @@ class WholeBodyIK:
         fk = K.fk_all(q)                        # all link poses for this q (once)
         rows, rhs, wts = [], [], []             # SECONDARY: weighted rows / right-hand sides
         prows, prhs = [], []                    # PRIMARY: strict rows (feet + grip)
+        krows, krhs = [], []                    # PRIMARY inequalities (keep-out plane)
 
         def add(J, e, w, ff=None, primary=False):
             # Add one task: its rows J (active columns only) and the desired
@@ -659,20 +655,21 @@ class WholeBodyIK:
             # Positive when the point (plus its radius) is behind the plane.
             keepoutError = KEEPOUT_DIST + radius - pointDistance
 
-            # Push it forward only when it crosses the plane (capped, so a
-            # deep crossing does not demand a huge velocity in one step).
-            if keepoutError > 0:
+            # Strict inequality: the point's velocity away from the plane must be
+            # at least LAM * error.  In front of the plane (error < 0) this only
+            # limits how fast it may approach; behind it, it must come back out
+            # (capped, so a deep crossing does not demand a huge velocity).
+            if KEEPOUT_ON:
                 jacobianPoint, _ = fk.jac(link, positionPoint)
                 jacobianTorso, _ = fk.jac(torso, positionPoint)
-                add(forwardDirection @ (jacobianPoint - jacobianTorso),
-                    min(keepoutError, KEEPOUT_EMAX),
-                    W_KEEPOUT)
+                krows.append((forwardDirection @ (jacobianPoint - jacobianTorso))[A])
+                krhs.append(LAM * min(keepoutError, KEEPOUT_EMAX))
 
         rows.append(np.sqrt(SECONDARY_DAMP) * np.eye(len(A)))   # prefer slower
         rhs.append(np.zeros(len(A)))
         Abig = np.vstack(rows)                   # SECONDARY: the big weighted Jacobian
         b = np.concatenate(rhs)                  # and its right-hand side
-        J1 = np.vstack(prows)                    # PRIMARY: feet (+ grip) Jacobian
+        J1 = np.vstack(prows)                    # PRIMARY: feet (+ grip) Jacobian; keep-out rows join below
         v1 = np.concatenate(prhs)                # and the velocities they must have
 
         # Two-level solve (null-space projection):
@@ -725,9 +722,19 @@ class WholeBodyIK:
             return np.clip(full, lo_v, hi_v), fixed, qp, N
 
         zero, none = np.zeros(len(A)), np.zeros(len(A), dtype=bool)
-        qA, fixA, qpA, NA = pin_loop(zero, none, False)                  # A
-        qdot, _, _, _ = pin_loop(qA * fixA, fixA, True)                  # B
-        qdot = np.clip(qdot, lo_v, hi_v)        # final safety clip
+        waiting = list(range(len(krows)))       # keep-out rows not (yet) needed
+        while True:
+            qA, fixA, qpA, NA = pin_loop(zero, none, False)              # A
+            qdot, _, _, _ = pin_loop(qA * fixA, fixA, True)              # B
+            qdot = np.clip(qdot, lo_v, hi_v)    # final safety clip
+            # Keep-out plane: any point that would cross it gets its row added
+            # to the primary, and both levels are solved again.
+            crossing = [i for i in waiting if krows[i] @ qdot < krhs[i] - 1e-6]
+            if not crossing:
+                break
+            J1 = np.vstack([J1] + [krows[i] for i in crossing])
+            v1 = np.r_[v1, [krhs[i] for i in crossing]]
+            waiting = [i for i in waiting if i not in crossing]
 
         # Speed limits: if any joint would move too fast, slow the WHOLE
         # motion down uniformly.  This keeps its direction, so the primary
@@ -1094,27 +1101,9 @@ class SwingScript:
             return tgt + np.array([0, 0, self.hcut_dz]), HCUT_S
         return tgt, CUT_S
 
-    def too_close(self, k):
-        '''True if swing k's target is inside the CUT_MIN_DIST cylinder.'''
-        tgt = self.targets[k % len(self.targets)]
-        return np.hypot(tgt[0] - self.F[0], tgt[1] - self.F[1]) < CUT_MIN_DIST
-
-    def _ready_goal(self, t):
-        '''Hold the ready pose facing this swing's target (no cut).'''
-        k = self.phase(t)[0]
-        tgt = self.targets[k % len(self.targets)]
-        psi = self.ik.heading(tgt)
-        a = blade_dir(self.th_ready, psi)
-        cut = self._handle('ready', psi) + CUT_S * a
-        return tgt, {'cut': cut, 'cutdot': np.zeros(3), 'a': a, 'adot': np.zeros(3),
-                     'psi': psi, 'wcut': W_CUT['other']}
-
     def goal(self, t, dt):
         '''Target position, phase name and the IK goal dict at time t.'''
-        k, name = self.phase(t)[:2]
-        if name not in ('move', 'hold') and self.too_close(k):
-            tgt, g = self._ready_goal(t)        # target too close: skip its cuts
-            return tgt, name, g
+        name = self.phase(t)[1]
         if name in dict(self.HPHASES):
             return self._hgoal(t, dt)
         tgt, h, th, psi, name = self.state(t)

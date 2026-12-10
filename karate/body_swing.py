@@ -42,7 +42,7 @@ from karate.wholebody            import WholeBodyIK, SwingScript, LEGS, MODELS, 
 #TIP TF NODE VISUALIZATION IMPORTS ########################################################################################################################
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import StaticTransformBroadcaster
-from karate.wholebody import CUT_S, CUT_MIN_DIST
+from karate.wholebody import CUT_S
 
 # Target head positions (x fwd, y left, z up) in meters, and what each shows.
 TARGETS = [
@@ -51,14 +51,15 @@ TARGETS = [
     (0.80,  0.00, 1.00),    # 3 low: crouch
     (0.78,  0.35, 1.25),    # 4 left: turn the torso
     (1.00, -0.30, 1.10),    # 5 right, far and low: everything together
-    (0.65,  0.00, 1.55),    # 6 close and high: lean back, straighten up
+    (0.00,  0.00, 1.25),    # 6 close and high: lean back, straighten up
+    (0.65,  0.00, 1.55),    # 7 close and high: lean back, straighten up
     # Further out: needs a deep lean, partly out of reach.
-    (1.20,  0.00, 1.20),    # 7 far ahead: deep lean
-    (1.20,  0.30, 1.15),    # 8 far left: lean + turn
-    (1.20, -0.30, 1.15),    # 9 far right: lean + turn
-    (1.30,  0.00, 1.00),    # 10 far and low: lean + crouch
-    (1.40,  0.00, 1.20),    # 11 very far: partial reach, stay balanced
-    (1.55,  0.00, 1.20),    # 12 out of reach: best effort, stay balanced
+    (1.20,  0.00, 1.20),    # 8 far ahead: deep lean
+    (1.20,  0.30, 1.15),    # 9 far left: lean + turn
+    (1.20, -0.30, 1.15),    # 10 far right: lean + turn
+    (1.30,  0.00, 1.00),    # 11 far and low: lean + crouch
+    (1.40,  0.00, 1.20),    # 12 very far: partial reach, stay balanced
+    (1.55,  0.00, 1.20),    # 13 out of reach: best effort, stay balanced
 ]
 
 
@@ -167,17 +168,9 @@ class BodySwingNode(Node):
             self.q = self.ik.target_q(self.q, tgt)        # move the dummy
             self.q = self.ik.step(self.q, dt, goal, self.qready)   # one whole-body IK step
             k, phase, tc, T = self.script.phase(ts)
-            if self.script.too_close(k):
-                # Target inside the too-close cylinder: no cut, just say so once.
-                if phase == 'hit' and k != self.reported:
-                    self.reported = self.hreported = k
-                    d = np.hypot(*(np.asarray(tgt[:2]) - self.script.F[:2]))
-                    self.get_logger().info(
-                        f'target {self.ids[k % len(self.ids)]} at {tuple(np.round(tgt, 2))}: '
-                        f'too close ({d:.2f} m < {CUT_MIN_DIST:.2f} m), cut skipped')
-            elif phase == 'hit' and tc >= T - 0.05 and k != self.reported:
+            if phase == 'hit' and tc >= T - 0.05 and k != self.reported:
                 self.report(k, tgt)                       # log the result once per swing
-            if phase == 'hcut' and not self.script.too_close(k):
+            if phase == 'hcut':
                 # Horizontal cut: track how close the cut point gets to the neck.
                 aim, cut_s = self.script.aim(ts)
                 _, pc, _ = self.ik.tool(self.q, cut_s)
