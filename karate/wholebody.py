@@ -34,6 +34,7 @@
      blade stays in the swing plane          (  50)      1
      blade swing angle (preferred)           (   5)      1
      blade edge leads the cut                (   2)      1
+     elbows in front of the torso            (  20)      1 per arm, only if too far back
 '''
 
 import numpy as np
@@ -61,19 +62,24 @@ W_SWING  = 5.0        # preferred blade angle within the plane (soft)
 W_EDGE   = 2.0        # blade edge (not the flat) leads the cut (soft)
 
 #TASK 8: ELBOWS DOWN PREFERENCE
-W_ELBOW_DOWN = 80.0  # Determines how strongly the solver prioritizes the elbow down correction   
+W_ELBOW_DOWN = 50.0  # Determines how strongly the solver prioritizes the elbow down correction   
 ELBOW_MARGIN = 0.03  # Minimum desired distance below the shoulder-hand midpoint (When acheived, the W_Elbow Down var turns off) 
 
 #TASK 9: ELBOWS OUT PREFERENCE
-W_ELBOW_OUT = 50.0     # Priority of keeping elbows away from the torso
+W_ELBOW_OUT = 40.0     # Priority of keeping elbows away from the torso
 ELBOW_OUT_MARGIN = 0.16  # Minimum lateral distance from torso centerline (m)
 
 #TASK 10: STRAIGHT WRIST PREF
-W_WRIST_PITCH = 10.0
+#Side to Side
+W_WRIST_PITCH = 1.0
 WRIST_PITCH_MARGIN = np.radians(15.0)
 
-W_WRIST_YAW = 3.0
+W_WRIST_YAW = 1.0
 WRIST_YAW_MARGIN = np.radians(15.0)
+
+#TASK 11: ELBOWS FORWARD PREFERENCE
+W_ELBOW_FORWARD = 20.0        # Priority of keeping elbows in front of the torso #20
+ELBOW_FORWARD_MARGIN = 0.15   # Minimum distance in front of the torso center (m) #0.05
 
 LAM = 35.0          # task error feedback gain (1/s)
 KP  = 2.0           # posture pull toward the ready stance (1/s)
@@ -99,7 +105,7 @@ LIMIT_ZONE = 0.10   # within 10% of a joint's range from a limit ...
 LIMIT_GAIN = 400.0  # ... its motion cost rises steeply
 
 # Geometry of the swing.
-CUT_S      = 0.70   # cut point: 0.70 m up the blade from the handle origin
+CUT_S      = 0.50   # cut point: 0.70 m up the blade from the handle origin
 CROUCH     = 0.05   # ready stance lowers the pelvis 5 cm (knees bent)
 THETA_UP   = -40.0  # raised blade angle (deg from vertical, + = forward)
 THETA_HIT  = 55.0   # preferred blade angle at the hit
@@ -543,6 +549,41 @@ class WholeBodyIK:
                         add(jacobianWrist,
                             wristAngleError,
                             wristWeight)
+
+        ##############################################################
+        # 11. ELBOW-FORWARD POSTURE PREFERENCE
+        ##############################################################
+
+        # Forward direction relative to the torso (turns and leans with it).
+        forwardDirection = rotationTorso[:, 0]
+
+        for side in ('left', 'right'):
+
+            # Identify the elbow link.
+            elbow = f'{side}_elbow_link'
+            positionElbow = fk.T[elbow][:3, 3]
+
+            # Current distance in front of the torso center.
+            elbowForwardDistance = forwardDirection @ (
+                positionElbow - positionTorso
+            )
+
+            # Positive when the elbow is too far back.
+            elbowForwardError = ELBOW_FORWARD_MARGIN - elbowForwardDistance
+
+            # Calculate relative elbow Jacobian.
+            jacobianElbow, _ = fk.jac(elbow, positionElbow)
+            jacobianTorso, _ = fk.jac(torso, positionElbow)
+
+            jacobianElbowForward = forwardDirection @ (
+                jacobianElbow - jacobianTorso
+            )
+
+            # Push forward only when the margin is violated.
+            if elbowForwardError > 0:
+                add(jacobianElbowForward,
+                    elbowForwardError,
+                    W_ELBOW_FORWARD)
 
         Abig = np.vstack(rows)                   # the big weighted Jacobian
         b = np.concatenate(rhs)                  # and its right-hand side
