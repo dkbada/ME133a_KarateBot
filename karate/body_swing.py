@@ -46,14 +46,15 @@ TARGETS = [
     (0.80,  0.00, 1.00),    # 3 low: crouch
     (0.78,  0.35, 1.25),    # 4 left: turn the torso
     (1.00, -0.30, 1.10),    # 5 right, far and low: everything together
-    (0.65,  0.00, 1.55),    # 6 close and high: lean back, straighten up
+    (0.00,  0.00, 1.25),    # 6 Edge Case Inside 
+    (0.65,  0.00, 1.55),    # 7 close and high: lean back, straighten up
     # Further out: a staggered stance (step forward) helps here.
-    (1.20,  0.00, 1.20),    # 7 far ahead: deep lean
-    (1.20,  0.30, 1.15),    # 8 far left: lean + turn (left-forward stance wins)
-    (1.20, -0.30, 1.15),    # 9 far right: lean + turn (right-forward wins)
-    (1.30,  0.00, 1.00),    # 10 far and low: lean + crouch
-    (1.40,  0.00, 1.20),    # 11 very far: partial reach, stay balanced
-    (1.55,  0.00, 1.20),    # 12 out of reach: best effort, stay balanced
+    (1.20,  0.00, 1.20),    # 8 far ahead: deep lean
+    (1.20,  0.30, 1.15),    # 9 far left: lean + turn (left-forward stance wins)
+    (1.20, -0.30, 1.15),    # 10 far right: lean + turn (right-forward wins)
+    (1.30,  0.00, 1.00),    # 11 far and low: lean + crouch
+    (1.40,  0.00, 1.20),    # 12 very far: partial reach, stay balanced
+    (1.55,  0.00, 1.20),    # 13 out of reach: best effort, stay balanced
 ]
 
 
