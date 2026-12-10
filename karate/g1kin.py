@@ -1,5 +1,4 @@
-'''g1kin.py
-
+'''
    Kinematics for the G1 + sword URDF (read directly from the URDF XML).
 
    kin = Kinematics(urdf_xml)      Parse joints (fixed, revolute, prismatic),
@@ -23,45 +22,36 @@
      prismatic:  Jv = n_j,               Jw = 0
 '''
 
-import math                         # scalar cos/sin (faster than numpy for one number)
-import numpy as np                  # vectors and matrices
-import xml.etree.ElementTree as ET  # parse the URDF (it is plain XML)
+import math
+import numpy as np
+import xml.etree.ElementTree as ET 
 
 
 def Rrpy(r, p, y):
-    '''Rotation matrix from URDF roll/pitch/yaw: R = Rz(yaw) Ry(pitch) Rx(roll).'''
-    # Precompute the six sines/cosines once.
     cr, sr, cp, sp, cy, sy = (np.cos(r), np.sin(r), np.cos(p), np.sin(p),
                               np.cos(y), np.sin(y))
     Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])   # roll about x
     Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])   # pitch about y
     Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])   # yaw about z
-    return Rz @ Ry @ Rx             # URDF convention: roll first, then pitch, then yaw
+    return Rz @ Ry @ Rx  
 
 
 def Rotn(n, a):
-    '''Rodrigues: rotation by angle a about unit axis n.'''
-    # R = I + sin(a) [n]x + (1 - cos(a)) [n]x^2, written out element by
-    # element (much faster than building the matrices with numpy).
-    x, y, z = float(n[0]), float(n[1]), float(n[2])   # axis components
+    '''Rotation by angle a about unit axis n.'''
+    x, y, z = float(n[0]), float(n[1]), float(n[2]) 
     c, s = math.cos(a), math.sin(a)
-    C = 1.0 - c                                        # "versine" term
+    C = 1.0 - c                                      
     return np.array([[c + x*x*C,   x*y*C - z*s, x*z*C + y*s],
                      [y*x*C + z*s, c + y*y*C,   y*z*C - x*s],
                      [z*x*C - y*s, z*y*C + x*s, c + z*z*C]])
 
 
-def cross(a, b):
-    '''Fast cross product of 3-vectors (or rows of Nx3 arrays).'''
-    # np.cross is general but slow for tiny arrays; this is ~10x faster.
+def cross(a, b): 
     a = np.asarray(a)
     b = np.asarray(b)
     if a.ndim == 1 and b.ndim == 1:
-        # Two single 3-vectors: the textbook formula.
         return np.array([a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2],
                          a[0]*b[1] - a[1]*b[0]])
-    # Otherwise treat each row as a 3-vector (broadcasting a single vector
-    # against many rows), and cross them row by row.
     a, b = np.broadcast_arrays(np.atleast_2d(a), np.atleast_2d(b))
     return np.stack([a[:, 1]*b[:, 2] - a[:, 2]*b[:, 1],
                      a[:, 2]*b[:, 0] - a[:, 0]*b[:, 2],
@@ -69,16 +59,14 @@ def cross(a, b):
 
 
 def _floats(text, default):
-    '''Parse a URDF attribute like "0 0 0.793" into floats (or use the default).'''
     return [float(v) for v in (text if text is not None else default).split()]
 
 
 class Kinematics:
-    # Joint types that have a joint variable q (fixed joints do not).
     MOVABLE = ('revolute', 'continuous', 'prismatic')
 
     def __init__(self, urdf_xml):
-        root = ET.fromstring(urdf_xml)      # the <robot> element
+        root = ET.fromstring(urdf_xml)     
 
         # Links: mass and COM offset (in the link frame).
         self.links = [l.get('name') for l in root.findall('link')]   # every link name
@@ -93,15 +81,15 @@ class Kinematics:
 
         # Joints.
         self.joints = []                # (name, type, parent, child, T, axis)
-        self.jointnames, lower, upper = [], [], []   # movable joints and their limits
+        self.jointnames, lower, upper = [], [], []   # movable joints and limits
         for j in root.findall('joint'):
             o = j.find('origin')        # fixed offset from the parent link frame
             T = np.eye(4)               # build that offset as a 4x4 transform
             T[:3, :3] = Rrpy(*_floats(o.get('rpy') if o is not None else None, '0 0 0'))
             T[:3, 3] = _floats(o.get('xyz') if o is not None else None, '0 0 0')
-            a = j.find('axis')          # rotation/translation axis (URDF default is x)
+            a = j.find('axis')          
             axis = np.array(_floats(a.get('xyz') if a is not None else None, '1 0 0'))
-            axis = axis / np.linalg.norm(axis)       # make sure it is a unit vector
+            axis = axis / np.linalg.norm(axis)       
             jtype = j.get('type')
             self.joints.append((j.get('name'), jtype, j.find('parent').get('link'),
                                 j.find('child').get('link'), T, axis))
@@ -111,9 +99,9 @@ class Kinematics:
                 lim = j.find('limit')   # joint limits (default +-pi if missing)
                 lower.append(float(lim.get('lower', -np.pi)) if lim is not None else -np.pi)
                 upper.append(float(lim.get('upper',  np.pi)) if lim is not None else np.pi)
-        self.index = {n: i for i, n in enumerate(self.jointnames)}   # name -> q index
+        self.index = {n: i for i, n in enumerate(self.jointnames)}
         self.qmin, self.qmax = np.array(lower), np.array(upper)
-        self.N = len(self.jointnames)   # number of movable joints (length of q)
+        self.N = len(self.jointnames)   
 
         # Tree: parent joint of each link, processing order (parents first),
         # and which movable joints lie above each link.

@@ -1,12 +1,10 @@
-'''wholebody.py
-
+'''
    Whole-body inverse kinematics for the G1 + sword: one big Jacobian with
    ALL robot joints (6 virtual floating-base + 12 legs + waist + arms: 29
    columns for the 23-DOF G1, 35 for the 29-DOF G1), solved at every time
-   step (differential IK, integrated at 100 Hz).  See MODELS for what differs
-   between the two.
+   step (differential IK, integrated at 100 Hz)
 
-   Two-level solve:
+   Two level solve:
      PRIMARY   strict tasks, met exactly (feet, grip, keep-out plane)
      SECONDARY everything else, a weighted least-squares problem solved in
                the primary's null space, so it can never disturb the primary.
@@ -14,8 +12,6 @@
    Each joint j contributes a              sqrt(mu_j) * qdot_j  = sqrt(mu_j) * KP*(qnom_j - q_j)
    "motion cost" row (posture), so cheap joints (arms) move first and
    expensive ones (legs, pelvis tilt) only when the tasks require it.
-
-   STANCE: the feet stay planted side by side (parallel) throughout.
 
    HORIZONTAL CUT: after each vertical strike, the
    robot winds up with the blade to its right and sweeps it level through
@@ -46,16 +42,16 @@
 
 import numpy as np
 
-from karate.g1kin import Kinematics, Rotn, cross            # FK, Jacobians, helpers
-from scipy.optimize import least_squares    # used once, for the cut's arm shape
+from karate.g1kin import Kinematics, Rotn, cross        
+from scipy.optimize import least_squares    
 
 
 
 ######################################################################
-# Grip geometry and ready stance.
+# Grip geometry and ready stance
+######################################################################
 
-# Lists the five arm joints (shoulder x3, elbow, wrist roll) for the left or
-# right arm.
+# Lists the five arm joints (shoulder x3, elbow, wrist roll) for the left or right arm
 def armjoints(side):
     return [f'{side}_shoulder_pitch_joint', f'{side}_shoulder_roll_joint',
             f'{side}_shoulder_yaw_joint',   f'{side}_elbow_joint',
@@ -86,7 +82,9 @@ READY_SEED = {
 
 
 ######################################################################
-# Secondary task weights (see the docstring).  Tune here.
+# Secondary task weights 
+######################################################################
+
 # A task's rows are multiplied by sqrt(weight), so a weight 100x larger
 # makes that task's error 100x more expensive in the least squares.
 # (The primary tasks have no weights: they are met exactly.)
@@ -243,7 +241,7 @@ MODELS = {
 }
 
 # Ablation: the tasks that can be switched off (weight or flag set to 0),
-# to show what each one is for.  Used by the 'ablate' node parameter.
+# to show what each one is for. Used by the 'ablate' node parameter.
 ABLATIONS = {
     'swing':     ['W_SWING'],                      # preferred blade angle
     'plane':     ['W_PLANE'],                      # blade stays in the swing plane
@@ -257,8 +255,6 @@ ABLATIONS = {
 }
 
 
-# Turns off the tasks you name (e.g. 'edge', 'keepout') so you can see what
-# happens without them.
 def apply_ablation(names):
     '''Switch off the named tasks (see ABLATIONS) for this process.'''
     for name in names:
@@ -268,7 +264,7 @@ def apply_ablation(names):
             globals()[weight] = 0.0
 
 
-# Joint name groups (as in the URDF).
+# Joint name groups (as in the URDF)
 ROBOT_BASE = ['base_x_joint', 'base_y_joint', 'base_z_joint',
               'base_yaw_joint', 'base_pitch_joint', 'base_roll_joint']
 LEGS = [f'{s}_{j}_joint' for s in ('left', 'right')
@@ -278,30 +274,18 @@ TARGET_HOME = np.array([0.84, 0.0, 1.31])     # target joints all zero
 FEET = ['left_ankle_roll_link', 'right_ankle_roll_link']   # the foot links
 
 
-# Builds a rotation matrix that turns things by an angle around the y axis.
 def Roty(a):
-    '''Rotation by angle a (rad) about the y axis.'''
     return Rotn([0, 1, 0], a)
 
-
-# Builds a rotation matrix that turns things by an angle around the z
-# (vertical) axis.
 def Rotz(a):
-    '''Rotation by angle a (rad) about the z axis.'''
     return Rotn([0, 0, 1], a)
 
-
-# Works out how far, and around which axis, one orientation has to turn to
-# match another.
 def eR(Rd, R):
     '''Orientation error (axis*angle, small-angle form).'''
     # Rotating R by this vector (as an angular velocity) turns it toward Rd.
     return 0.5 * (cross(R[:, 0], Rd[:, 0]) + cross(R[:, 1], Rd[:, 1]) +
                   cross(R[:, 2], Rd[:, 2]))
 
-
-# Gives the direction the blade points, from its tilt angle and the direction
-# the robot faces.
 def blade_dir(theta_deg, psi):
     '''Blade direction: tilted theta forward in the swing plane facing psi.'''
     # Start pointing up (z), tilt forward about y by theta, then turn the
@@ -309,8 +293,8 @@ def blade_dir(theta_deg, psi):
     return Rotz(psi) @ Roty(np.radians(theta_deg)) @ np.array([0, 0, 1.0])
 
 
-# Decides which motion-cost group a joint belongs to (arm, leg, waist...), to
-# look up how reluctant it is to move.
+# Decides which motion-cost group a joint belongs to (arm, leg, waist...)
+# to look up how reluctant it is to move.
 def group_of(name):
     '''Motion-cost group (key into MU) of a joint name.'''
     if name.startswith('base_'):
@@ -327,28 +311,31 @@ def group_of(name):
     return 'arm'                        # everything else: shoulders, elbows, wrist roll
 
 
-# The whole-body solver: knows the robot's joints and works out how every
-# joint should move each step.
+#######################################################################
+# Whole body solver to determine how joints should move each step
+#######################################################################
+
 class WholeBodyIK:
-    # Loads the robot model and sets up joint limits, motion costs and where
-    # the feet start.
     def __init__(self, urdf_xml):
         K = self.kin = Kinematics(urdf_xml)
-        # Which robot model this URDF is (see MODELS).
         self.model = '29' if 'right_wrist_pitch_joint' in K.index else '23'
         self.M = MODELS[self.model]
         self.hand = self.M['hand']
         self.grip = {k: np.asarray(v, dtype=float) for k, v in self.M['grip'].items()}
+        
         # Links that belong to the robot (+ sword), for the center of mass.
         self.robotlinks = [l for l in K.mass if not l.startswith('target')]
+        
         # Columns of the big Jacobian: every movable joint except the target's.
         self.active = [i for i, n in enumerate(K.jointnames) if n not in TARGET_JOINTS]
         self.tidx = [K.index[n] for n in TARGET_JOINTS]    # where the target sits in q
+        
         # Base motion cost of each active joint (before the joint-limit boost).
         self.mu0 = np.array([MU[group_of(K.jointnames[i])] for i in self.active])
         self.groups = [group_of(K.jointnames[i]) for i in self.active]
         self.isarm = np.array([g in ('arm', 'wrist') for g in self.groups])
         self.iswaist = np.array([group_of(K.jointnames[i]) == 'waist' for i in self.active])
+        
         # Joint limits used by the IK: the URDF's, with the pelvis tilt tightened.
         self.qmin, self.qmax = K.qmin.copy(), K.qmax.copy()
         for n, (lo, hi) in BASE_LIMITS.items():
@@ -358,22 +345,18 @@ class WholeBodyIK:
         fk = K.fk_all(np.zeros(K.N))
         self.set_feet({f: fk.T[f].copy() for f in FEET})
 
-    # Lists the arm joints for one side, including the extra wrist joints on
-    # the 29-DOF robot.
     def arms(self, side):
         '''Arm joint names for one side (shoulder, elbow, this model's wrists).'''
         return (armjoints(side)[:4] +
                 [f'{side}_{w}_joint' for w in self.M['wrists']])
 
-    # Records where the feet are planted and the point midway between them.
     def set_feet(self, feet):
         '''Planted foot poses, mid-feet point F (on the ground).'''
         self.feet = {f: T.copy() for f, T in feet.items()}
         mid = 0.5 * (self.feet[FEET[0]][:3, 3] + self.feet[FEET[1]][:3, 3])
         self.F = np.array([mid[0], mid[1], 0.0])    # reference point for headings
 
-    # Works out the outline of the feet on the floor (the area the robot's
-    # weight must stay over).
+    # Works out the outline of the feet on the floor
     @staticmethod
     def support_polygon(feet):
         '''Convex hull (counter-clockwise, 2D) of the given foot poses.'''
@@ -893,8 +876,7 @@ class WholeBodyIK:
         lo, hi = self.qmin[idx], self.qmax[idx]
         x0 = qbase[idx]
 
-        # Measures how far a guess at the arm angles is from what arm_shape
-        # wants.
+        # Measures how far a guess at the arm angles is from what arm_shape wants
         def res(x):
             q = qbase.copy()
             q[idx] = x
