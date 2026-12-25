@@ -22,8 +22,8 @@ setup(
     ]+otherfiles,
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='robot',
-    maintainer_email='robot@todo.todo',
+    maintainer='Dami Kim',
+    maintainer_email='119907191+dkbada@users.noreply.github.com',
     description='ME133a KarateBot',
     license='TODO: License declaration',
     # Executables: 'ros2 run karate <name>' runs module:function.

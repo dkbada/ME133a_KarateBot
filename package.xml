@@ -3,8 +3,8 @@
 <package format="3">
   <name>karate</name>
   <version>0.0.0</version>
-  <description>ME133a KarateBot: Unitree G1 (23 DOF) holding a sword</description>
-  <maintainer email="robot@todo.todo">robot</maintainer>
+  <description>ME133a KarateBot: Unitree G1 (23 or 29 DOF) holding a sword</description>
+  <maintainer email="119907191+dkbada@users.noreply.github.com">Dami Kim</maintainer>
   <license>TODO: License declaration</license>
 
   <depend>rclpy</depend>

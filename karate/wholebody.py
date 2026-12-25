@@ -385,10 +385,13 @@ class WholeBodyIK:
         pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]
 
         # Monotone chain: build each half keeping only left turns.
+        def cross2(a, b):       # z of a x b (np.cross dropped 2D vectors in NumPy 2.x)
+            return a[0] * b[1] - a[1] * b[0]
+
         def half(P):
             h = []
             for p in P:
-                while len(h) >= 2 and np.cross(h[-1] - h[-2], p - h[-2]) <= 0:
+                while len(h) >= 2 and cross2(h[-1] - h[-2], p - h[-2]) <= 0:
                     h.pop()
                 h.append(p)
             return h

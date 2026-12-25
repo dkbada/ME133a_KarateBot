@@ -31,9 +31,9 @@ import numpy as np
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # .../karate
 sys.path.insert(0, PKG)
 
-# The same 12 targets as karate/body_swing.py (head position, x fwd, y left, z up).
+# The same 13 targets as karate/body_swing.py (head position, x fwd, y left, z up).
 TARGETS = [(0.84, 0.00, 1.31), (1.05, 0.00, 1.25), (0.80, 0.00, 1.00), (0.78, 0.35, 1.25),
-           (1.00, -0.30, 1.10), (0.65, 0.00, 1.55), (1.20, 0.00, 1.20), (1.20, 0.30, 1.15),
+           (1.00, -0.30, 1.10), (0.00, 0.00, 1.25), (0.65, 0.00, 1.55), (1.20, 0.00, 1.20), (1.20, 0.30, 1.15),
            (1.20, -0.30, 1.15), (1.30, 0.00, 1.00), (1.40, 0.00, 1.20), (1.55, 0.00, 1.20)]
 
 # Torso mesh bounding box in the torso frame (from torso_link.STL), for the
@@ -173,7 +173,6 @@ def run(model, task, target_ids):
             d = np.linalg.norm(Th[:3, :3] @ np.array([0, 0, cs]) + Th[:3, 3] - aim)
             r['h'] = min(r.get('h', np.inf), d)
     out = {k: np.array(v) for k, v in S.items()}
-    out['skipped'] = np.array([sc.too_close(i) for i in range(len(targets))])
     out['vmiss'] = np.array([hits.get(i, {}).get('v', np.nan) for i in range(len(targets))])
     out['hmiss'] = np.array([hits.get(i, {}).get('h', np.nan) for i in range(len(targets))])
     return task, out
@@ -181,8 +180,7 @@ def run(model, task, target_ids):
 
 def summarize(d):
     '''One row of summary numbers for a run.'''
-    ok = ~d['skipped']
-    v, h = d['vmiss'][ok], d['hmiss'][ok]
+    v, h = d['vmiss'], d['hmiss']
     return {
         'vertical hits <5cm': int(np.sum(v < 0.05)), 'horizontal hits <5cm': int(np.sum(h < 0.05)),
         'mean vertical miss (cm)': 100 * np.nanmean(v), 'mean horizontal miss (cm)': 100 * np.nanmean(h),
@@ -291,7 +289,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--model', default='23', choices=list(WB.MODELS))
     ap.add_argument('--tasks', default='', help='comma-separated (default: all that apply)')
-    ap.add_argument('--targets', default='1-12', help="e.g. '1-4' or '1,3,5' (default 1-12)")
+    ap.add_argument('--targets', default='1-13', help="e.g. '1-4' or '1,3,5' (default 1-13)")
     ap.add_argument('--out', default=os.path.join(PKG, 'ablation_results'))
     ap.add_argument('--jobs', type=int, default=4, help='parallel runs (default 4)')
     ap.add_argument('--plot-seconds', type=float, default=60.0,
